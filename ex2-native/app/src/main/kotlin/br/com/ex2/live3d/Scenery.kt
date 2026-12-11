@@ -1,5 +1,6 @@
 package br.com.ex2.live3d
 
+import android.content.Context
 import com.google.android.filament.Box
 import com.google.android.filament.Engine
 import com.google.android.filament.IndexBuffer
@@ -61,16 +62,58 @@ object Scenery {
         return Palette(out[0], out[1], out[2], sun, cloud, day, dusk, star, salt, drift)
     }
 
-    /* ---------------- textura de ruído (gerada uma vez, repete sem emenda) ---------------- */
+    /* ---------------- textura de ruído (pré-assada em assets/noise-512.bin) ---------------- */
 
     const val NOISE = 512
+    private const val NOISE_ASSET = "noise-512.bin"
     /** cada célula da textura: R ruído suave (nuvens/rocha), G grão fino, B rachaduras (8 células por lado), A estrelas */
     @Volatile var noiseBytes: ByteBuffer? = null
         private set
 
-    @Synchronized fun prepareNoise(): ByteBuffer {
+    /**
+     * A textura é 100% constante: lida direto de assets/noise-512.bin (mmap sem cópia em RAM, < 5 ms).
+     * Fallback: cache em filesDir ou cálculo no CPU (computeNoise).
+     */
+    @Synchronized fun prepareNoise(ctx: Context): ByteBuffer {
         noiseBytes?.let { return it }
         val n = NOISE
+        val expected = n * n * 4
+        val t0 = System.currentTimeMillis()
+        try {
+            val buf = try {
+                ctx.assets.openFd(NOISE_ASSET).use { fd ->
+                    fd.createInputStream().channel.use { ch ->
+                        ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
+                    }
+                }
+            } catch (_: Throwable) {
+                val bytes = ctx.assets.open(NOISE_ASSET).use { it.readBytes() }
+                ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes).also { it.flip() }
+            }
+            if (buf.remaining() == expected) {
+                noiseBytes = buf
+                Diag.mark("Textura de ruído carregada do asset ($NOISE_ASSET) em ${System.currentTimeMillis() - t0} ms")
+                return buf
+            }
+        } catch (_: Throwable) { }
+        val cache = java.io.File(ctx.filesDir, "noise-v1-$n.bin")
+        if (cache.length() == expected.toLong()) try {
+            val buf = ByteBuffer.allocateDirect(expected).order(ByteOrder.nativeOrder())
+            java.io.RandomAccessFile(cache, "r").use { f -> f.channel.use { ch -> while (buf.hasRemaining() && ch.read(buf) >= 0) { } } }
+            if (!buf.hasRemaining()) { buf.flip(); noiseBytes = buf; return buf }
+        } catch (_: Throwable) { }
+        val out = computeNoise(n)
+        try {
+            val tmp = java.io.File(cache.path + ".tmp")
+            java.io.FileOutputStream(tmp).use { o -> o.channel.write(out.duplicate()) }
+            tmp.renameTo(cache)
+        } catch (_: Throwable) { }
+        Diag.mark("Textura de ruído calculada no processador em ${System.currentTimeMillis() - t0} ms")
+        noiseBytes = out
+        return out
+    }
+
+    private fun computeNoise(n: Int): ByteBuffer {
         val out = ByteBuffer.allocateDirect(n * n * 4).order(ByteOrder.nativeOrder())
         fun hp(x: Int, y: Int, p: Int, s: Int): Float {
             val xx = ((x % p) + p) % p; val yy = ((y % p) + p) % p
@@ -127,7 +170,6 @@ object Scenery {
             out.put((star * 255).toInt().toByte())
         }
         out.flip()
-        noiseBytes = out
         return out
     }
 

@@ -32,13 +32,15 @@ def fix_sky(path_in, path_out):
 
 for name in sorted(os.listdir(SRC)):
     src = os.path.join(SRC, name)
-    if name.startswith("sky-") and name.endswith(".jpg") and name != "sky-test.jpg":
+    # só o céu do dia entra no app: é a foto da luz de reflexo (World.FIXED_IBL); o céu da tela é 3D.
+    # Os outros (noite, dourado, nublado, tempestade) saíram na 2.9.6 e estão no arquivo morto.
+    if name == "sky-day.jpg":
         fix_sky(src, os.path.join(DST, name))
     # interior 3D simplificado (gltfpack -si 0.15); car-mirror = carro do reflexo (make_mirror_lod.py)
     # hubcap = calota da versão Pro (make_hubcap.py)
     elif name in ("car.glb", "interior.glb", "car-mirror.glb", "hubcap.glb"):
         shutil.copyfile(src, os.path.join(DST, name))
-shutil.copyfile(os.path.join(HERE, "..", "..", "ex2-3d", "FE-FONT.TTF"), os.path.join(DST, "FE-FONT.TTF"))
+shutil.copyfile(os.path.join(SRC, "FE-FONT.TTF"), os.path.join(DST, "FE-FONT.TTF"))    # fonte da placa Mercosul
 
 
 def plate_base():

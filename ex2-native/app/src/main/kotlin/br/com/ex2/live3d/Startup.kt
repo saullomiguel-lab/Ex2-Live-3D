@@ -5,12 +5,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
-import java.util.Calendar
+import android.os.SystemClock
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Trabalho pesado da abertura feito FORA da thread da tela: compilar os materiais e decodificar
- * as fotos (céu, interior, placa). Se a thread da tela trava mais de ~5 s, a central fecha o app.
+ * Trabalho pesado da abertura feito FORA da thread da tela: compilar os materiais essenciais e
+ * decodificar as fotos (placa). Se a thread da tela trava mais de ~5 s, a central fecha o app.
  */
 object Startup {
     private val main = Handler(Looper.getMainLooper())
@@ -27,36 +27,65 @@ object Startup {
     fun take(name: String): Bitmap? = bitmaps.remove(name)
 
     fun prepare(ctx: Context, done: () -> Unit) {
-        if (ready) { done(); return }
-        waiting.add(done)
-        if (running) return
-        running = true
         val app = ctx.applicationContext
+        synchronized(waiting) {
+            if (ready) {
+                main.post(done)
+                return
+            }
+            waiting.add(done)
+            if (running) return
+            running = true
+        }
         Thread({
-            val t0 = System.currentTimeMillis()
-            try { CrashGuard.collectIfNeeded(app) } catch (t: Throwable) { Diag.log("Relatório falhou: $t") }
+            // Executa CrashGuard em segundo plano independente para não bloquear os materiais 3D
+            Thread({
+                try { CrashGuard.collectIfNeeded(app) } catch (t: Throwable) { Diag.log("Relatório falhou: $t") }
+            }, "ex2-crashguard").start()
+
+            val t0 = SystemClock.elapsedRealtime()
             try {
-                Diag.log("Abertura: preparando materiais")
+                Diag.mark("Abertura: preparando materiais essenciais")
+                val tm0 = SystemClock.elapsedRealtime()
                 Materials.prepare(app)
-                Diag.log("Abertura: materiais ok (${System.currentTimeMillis() - t0} ms)")
-                Scenery.prepareNoise()
-                Diag.log("Abertura: textura do cenário ok (${System.currentTimeMillis() - t0} ms)")
-                val names = ArrayList<String>()
-                names.add("plate-base.jpg")   // (o céu agora é 3D: as fotos só servem aos reflexos, em tamanho reduzido)
+                val tm = SystemClock.elapsedRealtime() - tm0
+                Diag.mark("Abertura: materiais essenciais ok ($tm ms)")
+
+                val tn0 = SystemClock.elapsedRealtime()
+                Scenery.prepareNoise(app)
+                val tn = SystemClock.elapsedRealtime() - tn0
+                Diag.mark("Abertura: textura do cenário ok ($tn ms)")
+
+                val ti0 = SystemClock.elapsedRealtime()
+                IblBake.get(app)
+                val ti = SystemClock.elapsedRealtime() - ti0
+                Diag.mark("Abertura: luz ambiente ok ($ti ms)")
+
+                val tb0 = SystemClock.elapsedRealtime()
+                val names = arrayOf("plate-base.jpg")
                 for (n in names) {
                     val o = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888; inMutable = n == "plate-base.jpg" }
                     app.assets.open(n).use { s -> BitmapFactory.decodeStream(s, null, o)?.let { bitmaps[n] = it } }
                 }
-                Diag.log("Abertura: fotos ok (${System.currentTimeMillis() - t0} ms) · ${Diag.mem()}")
+                val tb = SystemClock.elapsedRealtime() - tb0
+                val total = SystemClock.elapsedRealtime() - t0
+                Diag.mark("Abertura: fotos ok ($tb ms, total Startup $total ms) · ${Diag.mem()}")
             } catch (t: Throwable) {
                 error = t
                 Diag.log("Abertura falhou: ${Log.trace(t)}")
             }
             main.post {
-                ready = true; running = false
-                val list = ArrayList(waiting); waiting.clear()
+                val list = synchronized(waiting) {
+                    ready = true
+                    running = false
+                    val copy = ArrayList(waiting)
+                    waiting.clear()
+                    copy
+                }
                 list.forEach { it() }
             }
+            // materiais secundários (widgets do wallpaper, feixes, LED) aquecem em baixa prioridade sem bloquear a abertura
+            Materials.prepareSecondaryAsync(app)
         }, "ex2-startup").start()
     }
 }

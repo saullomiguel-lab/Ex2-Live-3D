@@ -2,15 +2,41 @@ package br.com.ex2.live3d
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
 import java.io.File
 
 class App : Application() {
+    companion object {
+        /** true enquanto a tela principal do app está em primeiro plano (esconde o botão flutuante "3D") */
+        @Volatile var activityForeground = false
+    }
+
     override fun onCreate() {
         super.onCreate()
+        val t0 = SystemClock.elapsedRealtime()
         Diag.init(this)
+        val tDiag = SystemClock.elapsedRealtime() - t0
         CrashGuard.install(this)
-        Diag.log("App ${BuildConfig.VERSION_NAME} iniciado")
+        migratePrefs()
+        val tL0 = SystemClock.elapsedRealtime()
         L.init(this)
+        val tL = SystemClock.elapsedRealtime() - tL0
+        Diag.mark("App ${BuildConfig.VERSION_NAME} iniciado (Diag.init ${tDiag} ms, L.init ${tL} ms)")
+    }
+
+    /** Migra preferências legadas para garantir que o 3D não seja liberado em centrais já atualizadas */
+    private fun migratePrefs() {
+        val sp = Prefs.get(this)
+        if (!sp.getBoolean("bgFreeMigratedV2", false)) {
+            // Em versões anteriores o padrão salvo era 60 ou 180 s; redefine para 0 (nunca liberar) se estava no padrão antigo
+            val current = sp.getInt(Prefs.BG_FREE, 0)
+            if (current == 60 || current == 180) {
+                sp.edit().putInt(Prefs.BG_FREE, 0).putBoolean("bgFreeMigratedV2", true).apply()
+                Diag.log("Migração: bgFree redefinido de $current para 0 (persistente)")
+            } else {
+                sp.edit().putBoolean("bgFreeMigratedV2", true).apply()
+            }
+        }
     }
 
     /** o idioma do carro mudou (o papel de parede continua rodando: refaz os textos) */
@@ -43,7 +69,7 @@ object CrashGuard {
     fun ok(c: Context) {
         if (Prefs.bool(c, STARTING, false)) {
             Prefs.get(c).edit().putBoolean(STARTING, false).putInt(STREAK, 0).commit()
-            Diag.log("Primeiro quadro desenhado")
+            Diag.mark("Primeiro quadro desenhado")
         }
     }
 

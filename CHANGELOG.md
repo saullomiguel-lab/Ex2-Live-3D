@@ -1,5 +1,57 @@
 # Changelog
 
+## 2.9.6
+
+**Papel de parede: controle completo de posição e tamanho**
+- Novos botões **▼ ▲** (altura), **− +** (tamanho/zoom) e atalho rápido para voltar ao papel de parede original do carro, além de **◀ ● ▶** (lado e restaurar padrão).
+- **Trava da faixa livre:** o enquadramento agora projeta o contorno real do carro (incluindo escada, prancha ou bicicleta no teto) para manter o carro inteiro dentro da faixa livre em qualquer câmera, zoom ou altura.
+
+**Qualidade visual e modelo 3D refinado**
+- **Refino temporal (TAA)** quando a cena está parada para suavizar bordas e reflexos, voltando ao FXAA em movimento.
+- Modelo 3D revisado (portas, porta-malas, porta-malas dianteiro, interior, vedação do teto e faróis sem cintilação).
+- Novo controle de intensidade do LED embaixo do carro na Oficina Maluca.
+
+**Interface responsiva e desempenho**
+- Escala proporcional automática e modo tela cheia em celulares e tablets, mantendo o layout 1:1 na central do EX2.
+- Cache de reflexão na leitura do VHAL, reaproveitamento de matrizes no loop 3D e filtro de atualizações repetidas.
+
+## 2.9.5
+
+**Abertura muito mais rápida na central**
+- Texturas de iluminação e ruído (`ibl-studio.bin` e `noise-512.bin`) pré-geradas dentro do APK, modelos opcionais sob demanda, shaders em fila priorizada e leitura do VHAL em segundo plano.
+- Tema de inicialização ajustado para abrir direto no visual do app, com barra de progresso real e peças entrando atomicamente junto com a carroceria.
+
+**Modo Estrada no Automático corrigido**
+- Corrigida a dessincronia entre o app e o papel de parede; velocidade acima de 3 km/h sempre ativa o Modo Estrada no Automático, e modo demonstração unificado.
+
+**Ajustes visuais, rodas e sombra**
+- Sombra analítica suave no lago e na estrada; corrigida a pintura da roda 7 raios clássica e o encaixe da roda 6 raios esportiva.
+
+## 2.9.4
+
+**Papel de parede que não fica mais preto**
+- Superfície gerenciada diretamente pelo papel de parede, zerando erros de `EGL_BAD_SURFACE` ao alternar entre o app e a tela inicial.
+
+**Configuração inicial em 4 etapas e nova abertura**
+- Configuração rápida em 4 etapas (modelo, cor, placa e nome), traduzida nos 10 idiomas, com carregamento do 3D em segundo plano.
+- Abertura com degradê do app, painéis já na tela e barra de carregamento com a logo Geely.
+
+## 2.9.3
+
+- **Correção do carro branco com quadrados coloridos:** luz de reflexo da pintura calculada no processador uma única vez e guardada.
+- **Vigia automático do 3D** e botão **Reiniciar o 3D do carro** em Ajustes.
+
+## 2.9.2
+
+- Corrigidos: cabine acompanhando o rebaixamento do Tuning com a porta aberta, carro preto na remontagem e troca segura do papel de parede durante atualizações.
+- Abertura mais rápida com textura de cenário reaproveitada.
+
+## 2.9.1
+
+- **Tuning (Personalizar → Tuning):** 10 rodas esportivas, 5 cores de roda, LED inferior com 9 cores, rebaixamento com suspensão a ar, cor livre com 4 acabamentos, memória de cores e chave geral.
+- **Acessórios de teto:** bicicleta BMX e escolha de cores para escada, prancha e bicicleta.
+- **Papel de parede:** câmeras Dinâmica e Cinema enquanto dirige, liberação automática de memória em segundo plano e widget de carregamento mantido até fechar.
+
 ## 2.9.0
 
 **Widget de carregamento**

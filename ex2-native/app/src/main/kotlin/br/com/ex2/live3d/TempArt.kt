@@ -213,7 +213,7 @@ class TempView(c: Context) : View(c) {
     override fun onDraw(cv: Canvas) {
         val k = width / TempArt.REF_W
         val color = if (light) TempArt.LIGHT else TempArt.DARK
-        val right = if (mirror) TempArt.RIGHT * k + maxOf(TempArt.width(text, k), city?.let { TempArt.cityWidth(it, k) } ?: 0f) else width - TempArt.RIGHT * k
+        val right = if (mirror) Ui.insetLeft + TempArt.RIGHT * k + maxOf(TempArt.width(text, k), city?.let { TempArt.cityWidth(it, k) } ?: 0f) else width - Ui.insetRight - TempArt.RIGHT * k
         TempArt.draw(cv, text, color, k, right, topRef * k, light)
         city?.let { TempArt.drawCity(cv, it, (((color ushr 24) * TempArt.CITY_ALPHA).toInt() shl 24) or (color and 0xFFFFFF), k, right, topRef * k, light) }
     }

@@ -38,8 +38,37 @@ object Ui {
     val TRACK_OFF get() = if (dark) 0x40FFFFFF else 0xFFD3D9E1.toInt()
     val AMBER = 0xFFFF9F1A.toInt()
 
-    fun dp(c: Context, v: Float) = v * c.resources.displayMetrics.density
-    fun dpi(c: Context, v: Int) = (v * c.resources.displayMetrics.density + .5f).toInt()
+    /** escala proporcional da interface: 1.0 na central (1920×968 dp) e < 1.0 em telas menores (celulares/tablets) */
+    var scale = 1f
+        private set
+    /** true fora da central (telas menores que a referência): ativa modo jogo em tela cheia */
+    val compact get() = scale < 0.999f
+    /** recorte da câmera (px) para afastar painéis das bordas sem cortar o 3D */
+    var insetLeft = 0
+    var insetRight = 0
+
+    private const val REF_W = 1600f
+    private const val REF_H = 840f
+
+    /** recalcula a escala a partir do tamanho útil da janela em pixels; retorna true se mudou */
+    fun updateScale(c: Context, winW: Int, winH: Int): Boolean {
+        val d = c.resources.displayMetrics.density.coerceAtLeast(0.5f)
+        val wDp = (winW - insetLeft - insetRight).coerceAtLeast(1) / d
+        val hDp = winH.coerceAtLeast(1) / d
+        val s = minOf(wDp / REF_W, hDp / REF_H).coerceIn(0.35f, 1f)
+        val next = if (s >= 0.995f) 1f else s
+        val changed = Math.abs(next - scale) > 0.01f
+        scale = next
+        return changed
+    }
+
+    fun dp(c: Context, v: Float) = v * c.resources.displayMetrics.density * scale
+    fun dpi(c: Context, v: Int) = (v * c.resources.displayMetrics.density * scale + .5f).toInt()
+
+    fun setTextSp(tv: TextView, sp: Float) {
+        if (scale >= 0.999f) tv.textSize = sp
+        else tv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, dp(tv.context, sp))
+    }
 
     fun rounded(color: Int, radius: Float, stroke: Int = 0, strokeColor: Int = 0) = GradientDrawable().apply {
         setColor(color); cornerRadius = radius
@@ -66,7 +95,7 @@ object Ui {
 
     /** texto da interface: já sai no idioma do carro (o português é a chave da tradução; ver L) */
     fun text(c: Context, s: String, sp: Float = 18f, color: Int = TEXT, bold: Boolean = false) = TextView(c).apply {
-        text = L.t(s); textSize = sp; setTextColor(color)
+        text = L.t(s); setTextSp(this, sp); setTextColor(color)
         if (bold) typeface = MEDIUM
     }
 
@@ -158,7 +187,7 @@ class Segmented(c: Context, private val options: List<Pair<String, String>>, sel
 /** Chave liga/desliga desenhada (trilho arredondado, bolinha branca), azul quando ligada. */
 class Toggle(c: Context, checked: Boolean, private val onChange: (Boolean) -> Unit) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val d = c.resources.displayMetrics.density
+    private val d = Ui.dp(c, 1f)
     private var pos = if (checked) 1f else 0f
     var checked = checked
         private set
@@ -201,7 +230,7 @@ class Toggle(c: Context, checked: Boolean, private val onChange: (Boolean) -> Un
 class CarTopView(c: Context, private val isOpen: (String) -> Boolean, private val toggle: (String) -> Unit) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val zones = LinkedHashMap<String, RectF>()
-    private val d = c.resources.displayMetrics.density
+    private val d = Ui.dp(c, 1f)
 
     override fun onMeasure(w: Int, h: Int) = setMeasuredDimension((150 * d).toInt(), (250 * d).toInt())
 
@@ -262,7 +291,7 @@ class CarTopView(c: Context, private val isOpen: (String) -> Boolean, private va
  */
 class DayTrack(c: Context, private val onPick: (Int) -> Unit) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val d = c.resources.displayMetrics.density
+    private val d = Ui.dp(c, 1f)
     var dawn = 6 * 60; var dusk = 18 * 60
     var minute = 12 * 60
         set(v) { field = v; invalidate() }
@@ -314,7 +343,7 @@ class DayTrack(c: Context, private val onPick: (Int) -> Unit) : View(c) {
 /** Coluna que rola (hora ou minuto), no estilo dos seletores da central: o valor do meio em destaque. */
 class Wheel(c: Context, private val count: Int, start: Int, private val label: (Int) -> String) : View(c) {
     private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
-    private val d = c.resources.displayMetrics.density
+    private val d = Ui.dp(c, 1f)
     private val row = 64 * d
     private var offset = start * row          // posição contínua (em pixels)
     private var lastY = 0f

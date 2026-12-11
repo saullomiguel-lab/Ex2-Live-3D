@@ -14,7 +14,7 @@ import android.view.View
 class Hotspots(c: Context, private val isOpen: (String) -> Boolean, private val toggle: (String) -> Unit) : View(c) {
 
     private val set = SpotSet()
-    private val d = c.resources.displayMetrics.density
+    private val d get() = Ui.dp(context, 1f)
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -53,7 +53,8 @@ class Hotspots(c: Context, private val isOpen: (String) -> Boolean, private val 
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                downSpot = set.hit(e.x, e.y, 30 * d)
+                val hitR = maxOf(30f * d, 24f * resources.displayMetrics.density)
+                downSpot = set.hit(e.x, e.y, hitR)
                 return downSpot != null
             }
             MotionEvent.ACTION_UP -> {

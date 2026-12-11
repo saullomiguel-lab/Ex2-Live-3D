@@ -3,6 +3,7 @@ package br.com.ex2.live3d
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -17,13 +18,15 @@ import java.net.URL
 object LocalTelemetry {
     const val URL_ENERGY = "http://127.0.0.1:8888/api/energy"
 
-    class Data(
+    /** data class: compara por valor (só avisa as telas quando algo muda) */
+    data class Data(
         val speedKmh: Float?, val gear: String?, val wheelDeg: Float?,
         val doors: Map<String, Boolean>, val left: Boolean?, val right: Boolean?, val dipped: Boolean?,
         val side: Boolean?, val brake: Boolean?
     )
 
     @Volatile var last: Data? = null; private set
+    @Volatile var lastAt = 0L; private set
     @Volatile var status = "não consultado"; private set
     @Volatile var found = false; private set
 
@@ -32,7 +35,12 @@ object LocalTelemetry {
     private val main = Handler(Looper.getMainLooper())
     private val listeners = java.util.concurrent.CopyOnWriteArrayList<(Data) -> Unit>()
 
-    fun addListener(l: (Data) -> Unit) { listeners.add(l); start() }
+    fun addListener(l: (Data) -> Unit) {
+        if (l in listeners) return
+        listeners.add(l); start()
+        // só chega dado novo quando algo muda: quem entra agora recebe o último lido
+        last?.let { d -> main.post { if (l in listeners) l(d) } }
+    }
     fun removeListener(l: (Data) -> Unit) { listeners.remove(l); if (listeners.isEmpty()) stop() }
 
     @Synchronized private fun start() {
@@ -44,19 +52,24 @@ object LocalTelemetry {
 
     @Synchronized private fun stop() {
         handler?.removeCallbacksAndMessages(null)
-        thread?.quitSafely(); thread = null; handler = null
+        thread?.quitSafely(); thread = null; handler = null; sent = null
     }
+
+    /** último dado entregue às telas */
+    @Volatile private var sent: Data? = null
 
     private val tick: Runnable = object : Runnable {
         override fun run() {
             val d = try { fetch() } catch (t: Throwable) {
                 if (found) Diag.log("Serviço 8888: parou de responder ($t)")
-                found = false; status = "não encontrado (${t.javaClass.simpleName})"; null
+                found = false; last = null; lastAt = 0L; sent = null; status = "não encontrado (${t.javaClass.simpleName})"; null
             }
             if (d != null) {
                 if (!found) Diag.log("Serviço 8888: encontrado — velocidade, volante, farol baixo e freio disponíveis")
-                found = true; status = "encontrado"; last = d
-                main.post { listeners.forEach { it(d) } }
+                found = true; status = "encontrado"; last = d; lastAt = SystemClock.elapsedRealtime()
+                // 8 leituras por segundo, mas quase sempre iguais: repetir acordava a cena à toa
+                // (a validade continua pelo lastAt, atualizado a cada leitura)
+                if (d != sent) { sent = d; main.post { listeners.forEach { it(d) } } }
             }
             // achou: 8 consultas por segundo (como o app que o usa); não achou: tenta de 5 em 5 s
             handler?.postDelayed(this, if (found) 125L else 5000L)

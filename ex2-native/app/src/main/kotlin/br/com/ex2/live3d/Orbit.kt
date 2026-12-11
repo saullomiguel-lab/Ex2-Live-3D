@@ -50,6 +50,18 @@ class Orbit {
         if (!animate) { yaw = gYaw; pitch = gPitch; dist = gDist; tx = gtx; ty = gty; tz = gtz }
     }
 
+    /** câmera que segue algo a cada quadro: muda só o destino (com a suavidade [ease]); [snap] = corte seco */
+    fun aim(p: Pose, ease: Float, snap: Boolean = false) {
+        var y = p.yaw
+        while (y - yaw > PI) y -= (2 * PI).toFloat()
+        while (y - yaw < -PI) y += (2 * PI).toFloat()
+        gYaw = y; gPitch = p.pitch.coerceIn(minPitch, maxPitch); gDist = p.dist.coerceIn(minDist, maxDist)
+        gtx = p.tx; gty = p.ty; gtz = p.tz
+        vYaw = 0f; vPitch = 0f
+        this.ease = ease
+        if (snap) { yaw = gYaw; pitch = gPitch; dist = gDist; tx = gtx; ty = gty; tz = gtz }
+    }
+
     /** arrasto em pixels; sensibilidade: largura da tela ≈ 1,6 volta… meia volta */
     fun drag(dx: Float, dy: Float, width: Int) {
         val k = (PI * 1.4 / width).toFloat()

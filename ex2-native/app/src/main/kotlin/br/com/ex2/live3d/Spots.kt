@@ -23,7 +23,7 @@ class SpotSet {
         Spot(Openings.FR, doubleArrayOf(-.90, .92, .30), doubleArrayOf(-1.0, 0.0, 0.0)),
         Spot(Openings.RR, doubleArrayOf(-.88, .92, -.62), doubleArrayOf(-1.0, 0.0, 0.0)),
         Spot(Openings.FRUNK, doubleArrayOf(0.0, .90, 1.45), doubleArrayOf(0.0, .70, .71)),
-        Spot(Openings.TAILGATE, doubleArrayOf(0.0, 1.12, -1.86), doubleArrayOf(0.0, .30, -.95))
+        Spot(Openings.TAILGATE, doubleArrayOf(0.0, .86, -1.86), doubleArrayOf(0.0, .30, -.95))
     )
 
     /** matrizes da câmera (coluna principal), olho e tamanho da tela em pixels */

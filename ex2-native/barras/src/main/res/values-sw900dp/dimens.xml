@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- overlay: cada faixa de tela precisa da própria entrada. Valor em dp (= px na densidade 160 do emulador):
+     igual ao de values/ em px, o Gradle apagava a entrada "repetida" e o Android usava a medida dele aqui -->
+<resources>
+    <dimen name="navigation_bar_height">112dp</dimen>
+    <dimen name="navigation_bar_height_landscape">112dp</dimen>
+</resources>

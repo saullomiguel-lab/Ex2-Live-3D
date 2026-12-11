@@ -17,39 +17,40 @@ import com.google.android.filament.filamat.MaterialBuilder.VertexDomain
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 
 /**
  * Materiais próprios da cena (céu, chão do lago, montanhas, brilho das lanternas, chuva).
- * São compilados no aparelho na primeira vez (filamat) e guardados em cache na pasta do app,
- * então só a primeira abertura depois de instalar paga a compilação.
+ * São compilados no aparelho uma única vez por hash de versão dos shaders (filamat) e guardados
+ * em cache na pasta do app. Os essenciais são compilados no Startup; secundários (widgets do
+ * wallpaper, feixes, LED) aquecem em baixa prioridade ou sob demanda, com trava no compilador.
  */
-class Materials(ctx: Context, private val engine: Engine) {
-    // os materiais ficam prontos em arquivo (cache por versão); aqui só são carregados
-    val sky: Material
-    val ground: Material
-    val catcher: Material
-    val picture: Material
-    val glow: Material
-    val rain: Material
-    val mountain: Material
-    val spot: Material
-    val badge: Material
-    val beam: Material
-    val road: Material
-    val label: Material
-    val shade: Material
-    val sprite: Material
-    val backdrop: Material
+class Materials(private val ctx: Context, private val engine: Engine) {
+    private val loaded = HashMap<String, Material>()
+
+    val sky: Material get() = get("sky")
+    val ground: Material get() = get("ground")
+    val glow: Material get() = get("glow")
+    val rain: Material get() = get("rain")
+    val mountain: Material get() = get("mountain")
+    val spot: Material get() = get("spot")
+    val badge: Material get() = get("badge")
+    val beam: Material get() = get("beam")
+    val road: Material get() = get("road")
+    val label: Material get() = get("label")
+    val shade: Material get() = get("shade")
+    val sprite: Material get() = get("sprite")
+    val backdrop: Material get() = get("backdrop")
+    val underglow: Material get() = get("underglow")
 
     init {
         prepare(ctx)   // normalmente já feito em segundo plano pelo Startup
-        sky = load(ctx, "sky"); ground = load(ctx, "ground"); catcher = load(ctx, "catcher"); picture = load(ctx, "picture")
-        glow = load(ctx, "glow"); rain = load(ctx, "rain"); mountain = load(ctx, "mountain"); spot = load(ctx, "spot")
-        badge = load(ctx, "badge"); beam = load(ctx, "beam"); road = load(ctx, "road")
-        label = load(ctx, "label")
-        shade = load(ctx, "shade")
-        sprite = load(ctx, "sprite")
-        backdrop = load(ctx, "backdrop")
+        for (name in ESSENTIAL) get(name)
+    }
+
+    @Synchronized private fun get(name: String): Material = loaded.getOrPut(name) {
+        prepareOne(ctx, name)
+        load(ctx, name)
     }
 
     private fun load(ctx: Context, name: String): Material {
@@ -59,50 +60,99 @@ class Materials(ctx: Context, private val engine: Engine) {
         return Material.Builder().payload(buf, buf.remaining()).build(engine)
     }
 
-    fun destroy() {
-        listOf(sky, ground, catcher, picture, glow, rain, mountain, spot, badge, beam, road, label, shade, sprite, backdrop).forEach { engine.destroyMaterial(it) }
+    @Synchronized fun destroy() {
+        loaded.values.forEach { engine.destroyMaterial(it) }
+        loaded.clear()
     }
 
     companion object {
-    private fun file(ctx: Context, name: String) =
-        File(File(ctx.cacheDir, "mat-v${BuildConfig.VERSION_CODE}").apply { mkdirs() }, "$name.filamat")
+    /** revisão manual para shaders fora de commonGlsl/groundBody; evita recompilar em reinstalações sem troca de shader */
+    private const val SHADER_REV = "294-v2"
+    private val ESSENTIAL = listOf("sky", "ground", "road", "mountain", "shade", "backdrop", "rain", "glow", "badge")
+    private val SECONDARY = listOf("beam", "underglow", "spot", "label", "sprite")
+
+    private val shaderTag: String by lazy {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(SHADER_REV.toByteArray(Charsets.UTF_8))
+        md.update(commonGlsl.toByteArray(Charsets.UTF_8))
+        md.update(groundBody.toByteArray(Charsets.UTF_8))
+        md.digest().take(5).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun file(ctx: Context, name: String): File =
+        File(File(ctx.cacheDir, "mat-v$shaderTag").apply { mkdirs() }, "$name.filamat")
 
     private val sources: Map<String, () -> MaterialBuilder> get() = mapOf(
-        "sky" to { sky() }, "ground" to { ground() }, "catcher" to { catcher() }, "picture" to { picture() }, "glow" to { glow() }, "rain" to { rain() },
-        "mountain" to { mountain() }, "spot" to { spot() }, "badge" to { badge() }, "beam" to { beam() }, "road" to { road() }, "label" to { label() }, "shade" to { shade() }, "sprite" to { sprite() }, "backdrop" to { backdrop() })
+        "sky" to { sky() }, "ground" to { ground() }, "glow" to { glow() }, "rain" to { rain() },
+        "mountain" to { mountain() }, "spot" to { spot() }, "badge" to { badge() }, "beam" to { beam() },
+        "road" to { road() }, "label" to { label() }, "shade" to { shade() }, "sprite" to { sprite() },
+        "backdrop" to { backdrop() }, "underglow" to { underglow() }
+    )
 
-    /**
-     * Compila (uma vez por versão do app) os materiais que faltam (em segundo plano).
-     * Chamado na abertura e, em segundo plano, logo depois de instalar uma atualização.
-     */
-    @Synchronized fun prepare(ctx: Context) {
-        val missing = sources.filter { !file(ctx, it.key).isFile }
-        if (missing.isEmpty()) return
+    @Volatile private var cachePruned = false
+    private fun pruneOldCache(ctx: Context) {
+        if (cachePruned) return
+        cachePruned = true
+        val keep = file(ctx, "x").parentFile
+        ctx.cacheDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("mat-v") && it != keep }?.forEach { it.deleteRecursively() }
+    }
+
+    private fun compileOneLocked(ctx: Context, name: String, make: () -> MaterialBuilder) {
+        if (file(ctx, name).isFile) return
         if (!compilerReady) { MaterialBuilder.init(); compilerReady = true }
-        val t0 = System.currentTimeMillis()
-        // um por vez (o compilador nativo não é garantido para uso simultâneo); otimização leve = rápido
-        for ((name, make) in missing) {
-            val t1 = System.currentTimeMillis()
-            val pkg = make().name(name)
-                .platform(MaterialBuilder.Platform.MOBILE)
-                .targetApi(MaterialBuilder.TargetApi.OPENGL)
-                .optimization(MaterialBuilder.Optimization.PREPROCESSOR)
-                .build()
-            check(pkg.isValid) { "material $name não compilou" }
-            val b = pkg.buffer
-            val bytes = ByteArray(b.remaining()).also { b.get(it) }
-            val f = file(ctx, name)
-            val tmp = File(f.path + ".tmp")
-            tmp.writeBytes(bytes); tmp.renameTo(f)
-            Diag.log("Material $name: ${System.currentTimeMillis() - t1} ms")
+        val t1 = System.currentTimeMillis()
+        val pkg = make().name(name)
+            .platform(MaterialBuilder.Platform.MOBILE)
+            .targetApi(MaterialBuilder.TargetApi.OPENGL)
+            .optimization(MaterialBuilder.Optimization.PREPROCESSOR)
+            .build()
+        check(pkg.isValid) { "material $name não compilou" }
+        val b = pkg.buffer
+        val bytes = ByteArray(b.remaining()).also { b.get(it) }
+        val f = file(ctx, name)
+        val tmp = File(f.path + ".tmp")
+        tmp.writeBytes(bytes); tmp.renameTo(f)
+        Diag.log("Material $name: ${System.currentTimeMillis() - t1} ms")
+    }
+
+    /** compila os materiais essenciais da abertura (uma única vez por hash de shader) */
+    fun prepare(ctx: Context) = prepareList(ctx, ESSENTIAL)
+
+    /** compila todos os materiais (usado no BootReceiver após atualização) */
+    fun prepareAll(ctx: Context) = prepareList(ctx, ESSENTIAL + SECONDARY)
+
+    /** garante um material específico compilado em disco (trava por material; retorno imediato se já existe) */
+    fun prepareOne(ctx: Context, name: String) {
+        if (file(ctx, name).isFile) return
+        val make = sources[name] ?: error("material desconhecido: $name")
+        synchronized(this) {
+            if (file(ctx, name).isFile) return
+            pruneOldCache(ctx)
+            compileOneLocked(ctx, name, make)
         }
-        Diag.log("Materiais compilados: ${missing.keys} em ${System.currentTimeMillis() - t0} ms")
+    }
+
+    /** aquece os materiais secundários em baixa prioridade sem bloquear a abertura */
+    fun prepareSecondaryAsync(ctx: Context) {
+        val app = ctx.applicationContext
+        if (SECONDARY.all { file(app, it).isFile }) return
+        Thread({
+            try { prepareList(app, SECONDARY) } catch (t: Throwable) { Diag.log("Materiais secundários falharam: $t") }
+        }, "ex2-mats-sec").apply { isDaemon = true; priority = Thread.MIN_PRIORITY; start() }
+    }
+
+    private fun prepareList(ctx: Context, names: List<String>) {
+        val missing = names.filter { !file(ctx, it).isFile }
+        if (missing.isEmpty()) return
+        val t0 = System.currentTimeMillis()
+        for (name in missing) prepareOne(ctx, name)
+        Diag.mark("Materiais compilados ($missing) em ${System.currentTimeMillis() - t0} ms [cache mat-v$shaderTag]")
     }
 
     private var compilerReady = false
 
     /** teste (emulador): material simples com o mesmo tipo de mistura do chão */
-    fun testMaterial(engine: Engine, blend: String, depthWrite: Boolean, body: String): Material {
+    @Synchronized fun testMaterial(engine: Engine, blend: String, depthWrite: Boolean, body: String): Material {
         if (!compilerReady) { MaterialBuilder.init(); compilerReady = true }
         val b = base().variable(Variable.CUSTOM0, "pos")
             .uniformParameter(UniformType.FLOAT, "mirror")
@@ -136,22 +186,30 @@ class Materials(ctx: Context, private val engine: Engine) {
             return (-B - sqrt(max(B * B - 4.0 * A * C, 0.0))) / (2.0 * A);
         }
         vec3 toHdr(vec3 c) { return invFilmic(pow(clamp(c, 0.0, 1.0), vec3(2.2))); }
-        // sombra do carro "de estúdio" (2.9.0): no formato da planta do EX2 (4,13 x 1,81 m, retângulo de
-        // cantos redondos), escura por baixo, borda suave que sai pouco da lataria e contato sob os pneus.
-        // Antes eram manchas ovais (miolo escuro e redondo no meio: o usuário achou pobre). Só contas simples.
+        // sombra analítica de estúdio (2.9.4): contorno orgânico afunilado da planta do EX2 (4,13 x 1,81 m),
+        // oclusão profunda sob o entre-eixos, penumbra gaussiana macia sem degrau e contato firme sob os 4 pneus.
         float carShadow(vec2 p) {
             vec2 d = vec2(p.x, p.y - 0.13);
-            vec2 h = vec2(0.84, 1.98); float r = 0.42;
-            vec2 e = abs(d) - (h - r);
-            float sd = length(max(e, 0.0)) + min(max(e.x, e.y), 0.0) - r;   // < 0 dentro da planta
-            float inner = 1.0 - smoothstep(-0.62, 0.06, sd);               // embaixo do carro
-            float outer = (1.0 - smoothstep(-0.10, 0.50, sd)) * 0.42;       // penumbra fora da lataria
-            // frente e traseira (balanços altos) um pouco mais claras que o meio
-            float along = 1.0 - 0.22 * smoothstep(1.0, 2.0, abs(d.y));
-            vec2 w1 = vec2(abs(p.x) - 0.79, p.y - 1.44) / vec2(0.12, 0.27);
-            vec2 w2 = vec2(abs(p.x) - 0.79, p.y + 1.18) / vec2(0.12, 0.27);
-            float tires = (exp(-dot(w1, w1) * 2.2) + exp(-dot(w2, w2) * 2.2)) * 0.75;
-            return clamp(max(inner * 0.80 * along, outer) + tires * (1.0 - inner * 0.35), 0.0, 1.0);
+            float yn = clamp(d.y / 1.95, -1.0, 1.0);
+            float taper = 1.0 - (0.14 + 0.04 * smoothstep(0.0, 1.0, yn)) * yn * yn;
+            vec2 h = vec2(0.84 * taper, 1.94);
+            float r = 0.60 * taper;
+            vec2 q = abs(d) - (h - r);
+            float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+            // 1) oclusão ambiental sob o assoalho, aliviando sob os balanços dianteiro/traseiro
+            float overhang = 1.0 - 0.26 * smoothstep(0.95, 1.98, abs(d.y));
+            float core = (1.0 - smoothstep(-0.55, 0.14, sd)) * 0.76 * overhang;
+            // 2) penumbra externa gaussiana dupla (dissolve sem borda seca no lago e no asfalto)
+            float penD = max(sd + 0.14, 0.0);
+            float penumbra = exp(-penD * penD * 4.2) * 0.44;
+            float haloD = max(sd + 0.05, 0.0);
+            float halo = exp(-haloD * haloD * 1.15) * 0.16;
+            float body = 1.0 - (1.0 - core) * (1.0 - penumbra) * (1.0 - halo);
+            // 3) contato firme sob os 4 pneus (eixos y = +1,44 / -1,18; bitola |x| = 0,79)
+            vec2 tf = vec2(abs(p.x) - 0.79, p.y - 1.44) / vec2(0.14, 0.28);
+            vec2 tr = vec2(abs(p.x) - 0.79, p.y + 1.18) / vec2(0.14, 0.28);
+            float tires = (exp(-dot(tf, tf) * 2.4) + exp(-dot(tr, tr) * 2.4)) * 0.82;
+            return clamp(1.0 - (1.0 - body) * (1.0 - tires), 0.0, 1.0);
         }
     """.trimIndent()
 
@@ -320,12 +378,11 @@ class Materials(ctx: Context, private val engine: Engine) {
                 vec3 crust = materialParams.lake.rgb * (0.80 + grain * 0.24) + materialParams.lake.rgb * ridge * 0.22;
                 crust += vec3(0.20, 0.29, 0.43) * materialParams.misc.x * 0.35;
                 float a = 1.0 - m;
-                // sombra do carro (no lugar do carro refletido): miolo escuro sob a carroceria, penumbra
-                // larga que sai um pouco da lataria e contato mais escuro sob os pneus; no espelho d'água
-                // ela escurece o que é refletido (céu) também, como um reflexo escuro e suave
+                // sombra do carro: miolo escuro sob o entre-eixos, penumbra gaussiana suave
+                // e contato dos 4 pneus; composição óptica evita borda recortada no espelho d'água
                 float blob = carShadow(p) * materialParams.contact;
                 crust *= 1.0 - blob * 0.92;
-                a = max(a, min(1.0, blob * 1.15));
+                a = 1.0 - (1.0 - a) * (1.0 - min(1.0, blob * 0.96));
                 vec3 c = toHdr(crust);
                 vec2 b1 = vec2((p.x - 0.62) / 0.55, (p.y - 3.2) / 1.6);
                 vec2 b2 = vec2((p.x + 0.62) / 0.55, (p.y - 3.2) / 1.6);
@@ -473,9 +530,9 @@ class Materials(ctx: Context, private val engine: Engine) {
                 // estrada escura: luz suave de cima em volta do carro (sem ela a sombra some no asfalto preto)
                 asphalt += vec3(0.10, 0.105, 0.115) * pool * (1.0 - light) * (0.6 + 0.4 * day);
                 vec3 c = mix(asphalt, mix(lineD, lineL, light), lines * mix(0.85, 0.8 * (1.0 - smoothstep(14.0, 30.0, length(p))), light));
-                // sombra: miolo justo sob o carro + penumbra larga (sai um pouco da lataria) + contato dos pneus
+                // sombra de estúdio: oclusão sob o assoalho + penumbra suave + contato dos 4 pneus
                 float blob = carShadow(p) * materialParams.misc.y;
-                c *= 1.0 - min(blob, 0.88);
+                c *= 1.0 - min(blob * 1.04, 0.90);
                 float a = fade * (0.92 + 0.08 * lines);
                 // transição: o asfalto nasce debaixo do carro e se espalha, com uma borda de luz fria
                 float rr = length(p);
@@ -565,38 +622,6 @@ class Materials(ctx: Context, private val engine: Engine) {
             """.trimIndent()
         )
 
-    /* coletor de sombra: camada fina sobre o chão que só escurece onde o carro faz sombra
-       (com shadowMultiplier a biblioteca desenha apenas a sombra; o resto fica invisível) */
-    private fun catcher() = base()
-        .uniformParameter(UniformType.FLOAT, "strength")
-        .blending(BlendingMode.TRANSPARENT)
-        .shadowMultiplier(true)
-        .culling(CullingMode.NONE)
-        .depthWrite(false)
-        .material(
-            """
-            void material(inout MaterialInputs material) {
-                prepareMaterial(material);
-                material.baseColor = vec4(0.0, 0.0, 0.0, materialParams.strength);
-            }
-            """.trimIndent()
-        )
-
-    /* foto (interior) num quadro: textura com tom ajustável */
-    private fun picture() = base()
-        .require(VertexAttribute.UV0)
-        .samplerParameter(SamplerType.SAMPLER_2D, SamplerFormat.FLOAT, ParameterPrecision.DEFAULT, "tex")
-        .uniformParameter(UniformType.FLOAT3, "tint")
-        .culling(CullingMode.NONE)
-        .material(
-            """
-            void material(inout MaterialInputs material) {
-                prepareMaterial(material);
-                material.baseColor = vec4(texture(materialParams_tex, getUV0()).rgb * materialParams.tint, 1.0);
-            }
-            """.trimIndent()
-        )
-
     /* halo das lanternas: quadro virado para a câmera, soma luz (aditivo) */
     private fun glow() = base()
         .require(VertexAttribute.UV0)
@@ -612,6 +637,31 @@ class Materials(ctx: Context, private val engine: Engine) {
                 float r = dot(q, q);
                 float k = exp(-r * 5.0) * 0.85 + exp(-r * 22.0) * 0.6;
                 k *= 1.0 - smoothstep(0.75, 1.0, r);
+                material.baseColor = vec4(materialParams.color.rgb * (k * materialParams.color.a), 0.0);
+            }
+            """.trimIndent()
+        )
+
+    /* LED embaixo do carro (Tuning): brilho no chão que nasce no contorno da carroceria (aditivo).
+       shape = (meia largura e meio comprimento do quadro, meia largura e meio comprimento do carro) em metros */
+    private fun underglow() = base()
+        .require(VertexAttribute.UV0)
+        .uniformParameter(UniformType.FLOAT4, "color")
+        .uniformParameter(UniformType.FLOAT4, "shape")
+        .blending(BlendingMode.ADD)
+        .depthWrite(false)
+        .culling(CullingMode.NONE)
+        .material(
+            """
+            void material(inout MaterialInputs material) {
+                prepareMaterial(material);
+                vec4 S = materialParams.shape;
+                vec2 q = getUV0() * 2.0 - 1.0;
+                vec2 p = q * S.xy;
+                vec2 d = abs(p) - (S.zw - 0.35);
+                float sd = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - 0.35;
+                float k = sd < 0.0 ? 0.35 + 0.65 * exp(sd * 3.0) : exp(-sd * 3.4);
+                k *= 1.0 - smoothstep(0.82, 1.0, max(abs(q.x), abs(q.y)));
                 material.baseColor = vec4(materialParams.color.rgb * (k * materialParams.color.a), 0.0);
             }
             """.trimIndent()

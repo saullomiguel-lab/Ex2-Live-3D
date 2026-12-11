@@ -77,12 +77,13 @@ class TempHud(private val world: World) {
         val h = (th + 2 * pad).toInt() + 2
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         GreetArt.drawMask(Canvas(bmp), text, k, pad, pad)
-        gTex?.let { engine.destroyTexture(it) }
         val t = Texture.Builder().width(w).height(h).levels(1).sampler(Texture.Sampler.SAMPLER_2D)
             .format(Texture.InternalFormat.RGBA8).build(engine)
         TextureHelper.setBitmap(engine, t, 0, bmp, android.os.Handler(android.os.Looper.getMainLooper()), Runnable { bmp.recycle() })
+        val old = gTex
         gTex = t
         gMi.setParameter("tex", t, sampler)
+        old?.let { engine.destroyTexture(it) }
         val c = if (lightText) floatArrayOf(.95f, .95f, .95f, .5f) else floatArrayOf(.086f, .094f, .11f, 0f)
         gMi.setParameter("color", c[0], c[1], c[2], c[3])
         // mesmo topo da temperatura; margem esquerda de 64 px (em 1920)
@@ -127,12 +128,13 @@ class TempHud(private val world: World) {
         val h = (TempArt.CAP * k + 2 * pad + 6 * k + (if (city != null) TempArt.cityHeight(k) else 0f)).toInt() + 2
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         TempArt.drawMask(Canvas(bmp), text, k, w - pad, pad, city)
-        tex?.let { engine.destroyTexture(it) }
         val t = Texture.Builder().width(w).height(h).levels(1).sampler(Texture.Sampler.SAMPLER_2D)
             .format(Texture.InternalFormat.RGBA8).build(engine)
         TextureHelper.setBitmap(engine, t, 0, bmp, android.os.Handler(android.os.Looper.getMainLooper()), Runnable { bmp.recycle() })
+        val old = tex
         tex = t
         mi.setParameter("tex", t, sampler)
+        old?.let { engine.destroyTexture(it) }
         val c = if (lightText) floatArrayOf(1f, 1f, 1f, .5f) else floatArrayOf(.11f, .118f, .133f, 0f)
         mi.setParameter("color", c[0], c[1], c[2], c[3])
         // canto de cima à direita: borda direita do anel a 64 px (em 1920) e topo dos números a 123 px (em 1080)
@@ -216,10 +218,11 @@ class TempHud(private val world: World) {
             p.typeface = Ui.MEDIUM; p.textSize = bh * .38f; p.textAlign = android.graphics.Paint.Align.CENTER
             val base = bh / 2f - (p.ascent() + p.descent()) / 2
             cv.drawText("Fixo", bw * .26f, base, p); cv.drawText("Auto", bw * .74f, base, p)
-            pillTex?.let { engine.destroyTexture(it) }
+            val old = pillTex
             val t = upload(bmp)
             pillTex = t
             pillMi.setParameter("tex", t, sampler)
+            old?.let { engine.destroyTexture(it) }
             val qw = w / surfW; val qh = h / surfH
             val tm = engine.transformManager
             tm.setTransform(tm.getInstance(pillEntity), floatArrayOf(qw, 0f, 0f, 0f, 0f, qh, 0f, 0f, 0f, 0f, 1f, 0f,
@@ -263,10 +266,11 @@ class TempHud(private val world: World) {
             p.strokeWidth = s * .075f; p.color = 0xFFFFFFFF.toInt(); p.strokeCap = android.graphics.Paint.Cap.ROUND
             val a = s * .3f
             cv.drawLine(a, a, s - a, s - a, p); cv.drawLine(s - a, a, a, s - a, p)
-            closeTex?.let { engine.destroyTexture(it) }
+            val old = closeTex
             val t = upload(bmp)
             closeTex = t
             closeMi.setParameter("tex", t, sampler)
+            old?.let { engine.destroyTexture(it) }
             val q = d / surfW; val qh = d / surfH
             val tm = engine.transformManager
             tm.setTransform(tm.getInstance(closeEntity), floatArrayOf(q, 0f, 0f, 0f, 0f, qh, 0f, 0f, 0f, 0f, 1f, 0f,
@@ -280,9 +284,9 @@ class TempHud(private val world: World) {
         return changed
     }
 
-    /* ---------- botões redondos ao lado do Fixo|Auto: ◀ ● ▶ (posição do carro) e chuva ---------- */
+    /* ---------- botões redondos ao lado do Fixo|Auto: posição/tamanho do carro, chuva e imagem ---------- */
 
-    /** um botão redondo desenhado (mesmo estilo do X): [kind] = left, center, right, rain */
+    /** um botão redondo desenhado (mesmo estilo do X): [kind] = left, center, right, up, down, zoomIn, zoomOut, rain, photo */
     private inner class RoundBtn(val kind: String) {
         val mi = world.mats.sprite.createInstance()
         val entity = Geo.renderable(engine, mesh, mi, priority = 7)
@@ -318,6 +322,27 @@ class TempHud(private val world: World) {
                         p.strokeWidth = s * .06f; cv.drawCircle(r, r, s * .17f, p)
                         p.style = android.graphics.Paint.Style.FILL; cv.drawCircle(r, r, s * .055f, p)
                     }
+                    "up" -> { val path = android.graphics.Path().apply { moveTo(a, r + s * .07f); lineTo(r, r - s * .13f); lineTo(s - a, r + s * .07f) }; cv.drawPath(path, p) }
+                    "down" -> { val path = android.graphics.Path().apply { moveTo(a, r - s * .07f); lineTo(r, r + s * .13f); lineTo(s - a, r - s * .07f) }; cv.drawPath(path, p) }
+                    "zoomIn", "zoomOut" -> {   // lupa com + ou −
+                        val c = s * .45f
+                        p.strokeWidth = s * .06f; cv.drawCircle(c, c, s * .155f, p)
+                        p.strokeWidth = s * .08f; cv.drawLine(c + s * .115f, c + s * .115f, s * .71f, s * .71f, p)
+                        p.strokeWidth = s * .05f
+                        cv.drawLine(c - s * .075f, c, c + s * .075f, c, p)
+                        if (kind == "zoomIn") cv.drawLine(c, c - s * .075f, c, c + s * .075f, p)
+                    }
+                    "photo" -> {     // imagem (moldura, montanhas e sol): volta o papel de parede do carro
+                        p.strokeWidth = s * .055f
+                        cv.drawRoundRect(s * .27f, s * .31f, s * .73f, s * .69f, s * .06f, s * .06f, p)
+                        p.style = android.graphics.Paint.Style.FILL
+                        val m = android.graphics.Path().apply {
+                            moveTo(s * .31f, s * .655f); lineTo(s * .44f, s * .47f); lineTo(s * .53f, s * .585f)
+                            lineTo(s * .59f, s * .51f); lineTo(s * .69f, s * .655f); close()
+                        }
+                        cv.drawPath(m, p)
+                        cv.drawCircle(s * .605f, s * .405f, s * .045f, p)
+                    }
                     else -> {      // nuvem com pingos, riscada (suspender chuva)
                         p.style = android.graphics.Paint.Style.FILL
                         cv.drawCircle(r - s * .08f, r - s * .06f, s * .11f, p); cv.drawCircle(r + s * .06f, r - s * .1f, s * .14f, p)
@@ -328,10 +353,11 @@ class TempHud(private val world: World) {
                         cv.drawLine(s * .26f, s * .26f, s * .74f, s * .74f, p)
                     }
                 }
-                tex?.let { engine.destroyTexture(it) }
+                val old = tex
                 val t = upload(bmp)
                 tex = t
                 mi.setParameter("tex", t, sampler)
+                old?.let { engine.destroyTexture(it) }
                 val tm = engine.transformManager
                 tm.setTransform(tm.getInstance(entity), floatArrayOf(d / surfW, 0f, 0f, 0f, 0f, d / surfH, 0f, 0f, 0f, 0f, 1f, 0f,
                     (left + d / 2) / surfW, 1f - (top + d / 2) / surfH, 0f, 1f))
@@ -344,10 +370,18 @@ class TempHud(private val world: World) {
             return changed
         }
 
-        fun destroy() { scene.remove(entity); engine.destroyEntity(entity); engine.destroyMaterialInstance(mi); tex?.let { engine.destroyTexture(it) } }
+        fun destroy() {
+            scene.remove(entity)
+            engine.destroyEntity(entity)
+            EntityManager.get().destroy(entity)
+            engine.destroyMaterialInstance(mi)
+            tex?.let { engine.destroyTexture(it) }
+            tex = null
+        }
     }
 
-    private val roundBtns = linkedMapOf("left" to RoundBtn("left"), "center" to RoundBtn("center"), "right" to RoundBtn("right"), "rain" to RoundBtn("rain"))
+    private val roundBtns = linkedMapOf(*listOf("left", "center", "right", "rain", "up", "down", "zoomIn", "zoomOut", "photo")
+        .map { it to RoundBtn(it) }.toTypedArray())
 
     /** posiciona/mostra um botão redondo (op = 0 esconde); true = mudou */
     fun setRound(kind: String, op: Float, left: Float, top: Float, d: Float, surfW: Float, surfH: Float): Boolean =
@@ -396,14 +430,13 @@ class TempHud(private val world: World) {
         ChargeArt.draw(Canvas(bmp), m, k, 0f, 0f, dark, TempArt.font, local)
         // mesmo tamanho: só troca a imagem da textura (criar e destruir texturas várias vezes por minuto
         // durante horas de carga gastava memória da placa de vídeo)
-        val t = chgTex?.takeIf { w == chgW && h == chgH }?.also {
+        val old = chgTex
+        val t = old?.takeIf { w == chgW && h == chgH }?.also {
             TextureHelper.setBitmap(engine, it, 0, bmp, android.os.Handler(android.os.Looper.getMainLooper()), Runnable { bmp.recycle() })
-        } ?: run {
-            chgTex?.let { engine.destroyTexture(it) }
-            upload(bmp).also { chgW = w; chgH = h }
-        }
+        } ?: upload(bmp).also { chgW = w; chgH = h }
         chgTex = t
         chgMi.setParameter("tex", t, sampler)
+        if (old != null && old !== t) engine.destroyTexture(old)
         // canto de cima à direita: borda direita como a da temperatura; topo logo abaixo da barra do carro
         val left = visLeft + visW - TempArt.RIGHT * visW / TempArt.REF_W - w
         val top = 84f * surfH / TempArt.REF_H
@@ -439,16 +472,21 @@ class TempHud(private val world: World) {
         askKey = key
         askShown = show
         engine.renderableManager.let { it.setLayerMask(it.getInstance(askEntity), 0xff, if (show) 1 else 0) }
-        askTex?.let { engine.destroyTexture(it) }; askTex = null
-        if (!show) { askHits.rain.setEmpty(); askHits.later.setEmpty(); return true }
+        if (!show) {
+            askTex?.let { engine.destroyTexture(it) }; askTex = null
+            askHits.rain.setEmpty(); askHits.later.setEmpty()
+            return true
+        }
         val k = surfH / TempArt.REF_H
         val w = (RainAskArt.W * k).toInt() + 2; val h = (RainAskArt.H * k).toInt() + 2
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val local = RainAskArt.Hits()
         RainAskArt.draw(Canvas(bmp), k, dark, TempArt.font, local)
+        val old = askTex
         val t = upload(bmp)
         askTex = t
         askMi.setParameter("tex", t, sampler)
+        old?.let { engine.destroyTexture(it) }
         val left = visLeft + (visW - w) / 2f
         val top = 96f * k
         askHits.rain.set(local.rain); askHits.rain.offset(left, top)
@@ -464,28 +502,33 @@ class TempHud(private val world: World) {
     }
 
     fun destroy() {
+        val em = EntityManager.get()
         scene.remove(entity)
-        engine.destroyEntity(entity)
+        engine.destroyEntity(entity); em.destroy(entity)
         engine.destroyMaterialInstance(mi)
-        tex?.let { engine.destroyTexture(it) }
+        tex?.let { engine.destroyTexture(it) }; tex = null
         scene.remove(gEntity)
-        engine.destroyEntity(gEntity)
+        engine.destroyEntity(gEntity); em.destroy(gEntity)
         engine.destroyMaterialInstance(gMi)
-        gTex?.let { engine.destroyTexture(it) }
-        for (e in intArrayOf(bandEntity, pillEntity)) { scene.remove(e); engine.destroyEntity(e) }
+        gTex?.let { engine.destroyTexture(it) }; gTex = null
+        for (e in intArrayOf(bandEntity, pillEntity)) { scene.remove(e); engine.destroyEntity(e); em.destroy(e) }
         engine.destroyMaterialInstance(bandMi); engine.destroyMaterialInstance(pillMi)
-        bandTex?.let { engine.destroyTexture(it) }; pillTex?.let { engine.destroyTexture(it) }
-        scene.remove(closeEntity); engine.destroyEntity(closeEntity); engine.destroyMaterialInstance(closeMi)
-        closeTex?.let { engine.destroyTexture(it) }
-        scene.remove(chgEntity); engine.destroyEntity(chgEntity); engine.destroyMaterialInstance(chgMi)
-        chgTex?.let { engine.destroyTexture(it) }
+        bandTex?.let { engine.destroyTexture(it) }; bandTex = null
+        pillTex?.let { engine.destroyTexture(it) }; pillTex = null
+        scene.remove(closeEntity); engine.destroyEntity(closeEntity); em.destroy(closeEntity)
+        engine.destroyMaterialInstance(closeMi)
+        closeTex?.let { engine.destroyTexture(it) }; closeTex = null
+        scene.remove(chgEntity); engine.destroyEntity(chgEntity); em.destroy(chgEntity)
+        engine.destroyMaterialInstance(chgMi)
+        chgTex?.let { engine.destroyTexture(it) }; chgTex = null
         roundBtns.values.forEach { it.destroy() }
-        scene.remove(askEntity); engine.destroyEntity(askEntity); engine.destroyMaterialInstance(askMi)
-        askTex?.let { engine.destroyTexture(it) }
+        scene.remove(askEntity); engine.destroyEntity(askEntity); em.destroy(askEntity)
+        engine.destroyMaterialInstance(askMi)
+        askTex?.let { engine.destroyTexture(it) }; askTex = null
         mesh.destroy(engine)
         engine.destroyView(view)
         engine.destroyScene(scene)
         engine.destroyCameraComponent(camEntity)
-        EntityManager.get().destroy(camEntity)
+        em.destroy(camEntity)
     }
 }

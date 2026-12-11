@@ -58,3 +58,18 @@ Hoje é %s‖Today is %s‖Hoy es %s‖Nous sommes %s‖Сегодня %s‖ال
 Suspender chuva‖Stop rain‖Detener lluvia‖Arrêter la pluie‖Убрать дождь‖إيقاف المطر‖หยุดฝน‖Tắt mưa‖Hentikan hujan‖停止下雨
 Chuva suspensa por 1 hora‖Rain stopped for 1 hour‖Lluvia detenida por 1 hora‖Pluie arrêtée pendant 1 heure‖Дождь убран на 1 час‖تم إيقاف المطر لمدة ساعة‖หยุดฝน 1 ชั่วโมง‖Đã tắt mưa trong 1 giờ‖Hujan dihentikan 1 jam‖已停止下雨 1 小时
 Chuva suspensa‖Rain stopped‖Lluvia detenida‖Pluie arrêtée‖Дождь убран‖تم إيقاف المطر‖หยุดฝนแล้ว‖Đã tắt mưa‖Hujan dihentikan‖已停止下雨
+Qual é o seu modelo?‖Which model is yours?‖¿Cuál es tu modelo?‖Quel est votre modèle ?‖Какая у вас версия?‖ما هو طراز سيارتك؟‖รถของคุณเป็นรุ่นไหน?‖Xe của bạn là phiên bản nào?‖Model mana milik Anda?‖您的车型是哪一款？
+Calotas aro 15 · teto na cor do carro‖15" wheel covers · body-colored roof‖Tapacubos de 15" · techo al color del auto‖Enjoliveurs 15" · toit couleur carrosserie‖Колпаки 15" · крыша в цвет кузова‖أغطية عجلات 15 بوصة · سقف بلون الهيكل‖ฝาครอบล้อ 15 นิ้ว · หลังคาสีเดียวกับตัวรถ‖Ốp mâm 15 inch · nóc cùng màu thân xe‖Dop roda 15" · atap sewarna bodi‖15 英寸轮毂罩 · 车身同色车顶
+Rodas aro 16 · teto bitom · câmeras 360°‖16" alloy wheels · two-tone roof · 360° cameras‖Rines de 16" · techo bitono · cámaras 360°‖Jantes 16" · toit bicolore · caméras 360°‖Диски 16" · двухцветная крыша · камеры 360°‖عجلات 16 بوصة · سقف بلونين · كاميرات 360°‖ล้ออัลลอย 16 นิ้ว · หลังคาทูโทน · กล้อง 360°‖Mâm 16 inch · nóc hai tông màu · camera 360°‖Velg 16" · atap two-tone · kamera 360°‖16 英寸轮毂 · 双色车顶 · 360° 影像
+Qual a cor do seu EX2?‖What color is your EX2?‖¿De qué color es tu EX2?‖Quelle est la couleur de votre EX2 ?‖Какого цвета ваш EX2?‖ما لون سيارتك EX2؟‖EX2 ของคุณสีอะไร?‖EX2 của bạn màu gì?‖Apa warna EX2 Anda?‖您的 EX2 是什么颜色？
+Deseja colocar a placa no seu carro?‖Would you like to add a license plate?‖¿Quieres poner la placa en tu auto?‖Souhaitez-vous ajouter la plaque d'immatriculation ?‖Добавить номер на автомобиль?‖هل تريد إضافة رقم اللوحة لسيارتك؟‖ต้องการใส่ป้ายทะเบียนให้รถของคุณไหม?‖Bạn có muốn gắn biển số lên xe không?‖Ingin memasang pelat nomor di mobil Anda?‖要为您的爱车添加车牌吗？
+Qual é a placa do seu EX2?‖What is your EX2's license plate?‖¿Cuál es la placa de tu EX2?‖Quelle est la plaque de votre EX2 ?‖Какой номер у вашего EX2?‖ما رقم لوحة سيارتك EX2؟‖ป้ายทะเบียน EX2 ของคุณคืออะไร?‖Biển số EX2 của bạn là gì?‖Apa pelat nomor EX2 Anda?‖您的 EX2 车牌号是什么？
+Como gostaria de ser chamado para saudações?‖What would you like to be called in greetings?‖¿Cómo te gustaría que te llamemos en los saludos?‖Comment souhaitez-vous être appelé dans les salutations ?‖Как к вам обращаться в приветствиях?‖كيف تحب أن نناديك في التحيات؟‖อยากให้เรียกคุณว่าอะไรในคำทักทาย?‖Bạn muốn được gọi thế nào trong lời chào?‖Ingin dipanggil siapa untuk sapaan?‖问候语中希望如何称呼您？
+Exemplo: "Bom dia, %s!"‖Example: "Good morning, %s!"‖Ejemplo: "¡Buenos días, %s!"‖Exemple : « Bonjour, %s ! »‖Пример: «Доброе утро, %s!»‖مثال: "صباح الخير، %s!"‖ตัวอย่าง: "สวัสดีตอนเช้า %s!"‖Ví dụ: "Chào buổi sáng, %s!"‖Contoh: "Selamat pagi, %s!"‖示例：“早上好，%s！”
+Maria‖Maria‖María‖Marie‖Мария‖ماريا‖มาเรีย‖Maria‖Maria‖玛丽亚
+Avançar‖Next‖Siguiente‖Suivant‖Далее‖التالي‖ถัดไป‖Tiếp theo‖Lanjut‖下一步
+Voltar‖Back‖Volver‖Retour‖Назад‖رجوع‖ย้อนกลับ‖Quay lại‖Kembali‖返回
+Sim‖Yes‖Sí‖Oui‖Да‖نعم‖ใช่‖Có‖Ya‖是
+Não‖No‖No‖Non‖Нет‖لا‖ไม่‖Không‖Tidak‖否
+Rosa Aurora‖Aurora Pink‖Rosa Aurora‖Rose Aurora‖Розовый Aurora‖وردي أورورا‖ชมพูออโรร่า‖Hồng Aurora‖Merah Muda Aurora‖极光粉
+Bege Nebula‖Nebula Beige‖Beige Nebula‖Beige Nebula‖Бежевый Nebula‖بيج نيبولا‖เบจเนบิวลา‖Be Nebula‖Krem Nebula‖星云米

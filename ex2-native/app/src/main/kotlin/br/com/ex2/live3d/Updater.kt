@@ -112,7 +112,7 @@ object Updater {
 
     /** baixa e instala (tudo em segundo plano; a aba mostra o andamento) */
     fun install(ctx: Context, r: Release) {
-        val app = ctx.applicationContext
+        val app = ctx.applicationContext; appCtx = app
         if (busy) return
         busy = true; progress = 0f; shellTried = false; setStatus(L.f("Baixando a versão %s…", r.version))
         Thread({
@@ -151,8 +151,13 @@ object Updater {
                 if (info.versionCode <= BuildConfig.VERSION_CODE) throw RuntimeException("versão ${info.versionCode} não é mais nova")
                 setStatus(L.t("Instalando…"))
                 lastFile = file
+                // marca sincronamente para o BootReceiver reabrir o app assim que a troca terminar
+                Prefs.get(app).edit().putBoolean(Prefs.UPD_REOPEN, true).commit()
+                // tira o papel de parede 3D da tela antes (dá tempo do sistema fechá-lo)
+                if (WallpaperSwitch.parkForUpdate(app)) Thread.sleep(1500)
                 commit(app, file)
             } catch (e: Exception) {
+                Prefs.get(app).edit().putBoolean(Prefs.UPD_REOPEN, false).apply()
                 busy = false; progress = -1f
                 setStatus(L.t("Falha ao baixar") + " (" + e.javaClass.simpleName + ")")
                 Diag.log("Atualização: falhou o download: $e")
@@ -181,7 +186,7 @@ object Updater {
 
     /** teste no emulador: instala um APK já na pasta do app pelo mesmo caminho do GitHub (sem baixar) */
     fun installLocal(ctx: Context, path: String) {
-        val app = ctx.applicationContext
+        val app = ctx.applicationContext; appCtx = app
         if (busy) return
         busy = true; shellTried = false
         Thread({
@@ -189,7 +194,10 @@ object Updater {
             @Suppress("DEPRECATION") val info = app.packageManager.getPackageArchiveInfo(file.path, 0)
             @Suppress("DEPRECATION") Diag.log("Atualização (teste): ${file.path} → ${info?.packageName} v${info?.versionCode}")
             if (info == null || info.packageName != app.packageName) { fail("APK inválido"); return@Thread }
-            setStatus(L.t("Instalando…")); lastFile = file; commit(app, file)
+            setStatus(L.t("Instalando…")); lastFile = file
+            Prefs.get(app).edit().putBoolean(Prefs.UPD_REOPEN, true).commit()
+            if (WallpaperSwitch.parkForUpdate(app)) Thread.sleep(1500)
+            commit(app, file)
         }, "ex2-update-test").start()
     }
 
@@ -219,7 +227,14 @@ object Updater {
         }, "ex2-update-pm").start()
     }
 
-    private fun fail(msg: String) { busy = false; progress = -1f; setStatus(msg) }
+    private fun fail(msg: String) {
+        busy = false; progress = -1f; setStatus(msg)
+        appCtx?.let {
+            Prefs.get(it).edit().putBoolean(Prefs.UPD_REOPEN, false).apply()
+            WallpaperSwitch.unpark(it)   // não instalou: o papel de parede 3D volta
+        }
+    }
+    private var appCtx: Context? = null
 
     private val resultReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {

@@ -25,6 +25,11 @@ import kotlin.math.sin
 object Diag {
     private const val TAG = "EX2Live3D"
     private const val MAX_BYTES = 1_500_000L
+    /** instante de início do processo para telemetria acumulada (+X ms) */
+    val t0: Long = android.os.SystemClock.elapsedRealtime()
+    fun sinceStart(): Long = android.os.SystemClock.elapsedRealtime() - t0
+    fun mark(msg: String) = log("$msg (+${sinceStart()} ms)")
+
     private val lines = ArrayDeque<String>()
     private val time = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     private var vhalFile: File? = null
@@ -149,6 +154,12 @@ object Prefs {
     const val DIAG_RECORD = "diagRecord"; const val MAP = "map"
     const val LAT = "lat"; const val LON = "lon"; const val WX_CODE = "wxCode"; const val WX_AT = "wxAt"; const val WX_TEMP = "wxTemp"
     const val ATTEMPTS = "recoveryAttempts"
+    /** papel de parede 3D tirado da tela para a atualização (recolocado depois) */
+    const val UPD_PARKED = "updParked"
+    /** atualização iniciada dentro do app: reabre a MainActivity assim que terminar */
+    const val UPD_REOPEN = "updReopen"
+    /** vista 3D suspensa pelo botão "Plano de Fundo" (exibe o botão "3D" na tela inicial) */
+    const val WALL_SUSPENDED = "wallSuspended"
     // teste de desempenho (Ajustes): medidor na tela e partes que podem ser desligadas
     const val PERF_HUD = "perfHud"; const val T_MOUNTAINS = "tMountains"; const val T_MOUNT_MIRROR = "tMountMirror"
     const val T_CLOUDS = "tClouds"; const val T_DYNRES = "tDynRes"; const val T_MSAA = "tMsaa"
@@ -156,6 +167,14 @@ object Prefs {
     const val SCENE = "scene"; const val DEMO = "demoDrive"
     const val OUT_TEMP = "outTemp"          // widget de temperatura externa (liga/desliga)
     const val AUTO_CAM = "autoCam"          // câmera automática: andando mostra o carro por trás
+    /** câmera do papel de parede andando: "fixa" (por trás), "dinamica" (reage ao carro) ou "cinema" (troca de tomada) */
+    const val DRIVE_CAM = "driveCam"
+    /** "suave" (deslizes longos) ou "divertida" (cortes secos e movimentos fortes) */
+    const val CAM_STYLE = "camStyle"
+    /** segundos até a vista voltar sozinha depois de girar o carro com o dedo */
+    const val WALL_BACK_SECS = "wallBackSecs"
+    /** segundos escondido (CarPlay, outro app) para tirar o 3D da memória; 0 = nunca */
+    const val BG_FREE = "bgFree"
     const val WALL_FIXED = "wallFixed"; const val WALL_FIXED_POSE = "wallFixedPose"   // papel de parede: vista fixada pelo usuário
     const val IDLE_MIN = "idleMin"          // cenário automático: minutos parado para voltar à paisagem
     // saudação da tela inicial
@@ -189,6 +208,8 @@ object Prefs {
     const val RAIN_OK = "rainOk"; const val RAIN_SNOOZE = "rainSnooze"; const val RAIN_ASK = "rainAsk"
     /** papel de parede: carro deslocado para o lado (fração da largura da tela; 0 = meio) */
     const val WALL_SHIFT = "wallShift"
+    const val WALL_SHIFT_Y = "wallShiftY"   // papel de parede: altura do carro (▲▼)
+    const val WALL_ZOOM = "wallZoom"        // papel de parede: tamanho do carro (+ −)
 
     /** segundos parado para voltar à paisagem (lê o valor antigo em minutos, se houver) */
     fun idleSecs(c: Context) = get(c).getInt(IDLE_SECS, get(c).getInt(IDLE_MIN, 3) * 60)
@@ -202,8 +223,10 @@ object Prefs {
     fun autoWeather(c: Context) = bool(c, AUTO_WEATHER, true)
     fun touch(c: Context) = bool(c, TOUCH, true)
 
-    /** resolução relativa por nível de qualidade */
-    fun scale(c: Context) = when (str(c, QUALITY, "media")) { "alta" -> 1f; "economica" -> .62f; else -> .8f }
+    /** resolução relativa com o carro parado (Média e Alta ficam 100% nítidas; Econômica alivia) */
+    fun scale(c: Context) = when (str(c, QUALITY, "media")) { "alta" -> 1f; "economica" -> .72f; else -> 1f }
+    /** resolução interna enquanto gira/anima (mantém a central leve sem sacrificar a imagem parada) */
+    fun movingScale(c: Context) = when (str(c, QUALITY, "media")) { "alta" -> .85f; "economica" -> .60f; else -> .72f }
     fun shadows(c: Context) = str(c, QUALITY, "media") != "economica"
 }
 

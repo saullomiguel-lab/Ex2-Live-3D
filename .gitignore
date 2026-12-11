@@ -16,3 +16,11 @@ ex2-native/assets-src/
 ex2-native/keys/
 *.pk8
 *.pem
+
+# arquivos locais de ferramentas e testes
+*.blend
+*.blend1
+__pycache__/
+ex2-native/qa_onboarding/
+ex2-native/tools/dex/
+

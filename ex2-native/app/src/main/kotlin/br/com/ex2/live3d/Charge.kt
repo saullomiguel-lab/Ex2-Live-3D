@@ -235,7 +235,7 @@ class ChargeMonitor private constructor(c: Context) : CarBridge.Listener {
             val now = SystemClock.elapsedRealtime()
             if (speed > 5f) { if (movingSince == 0L) movingSince = now } else movingSince = 0L
             if (!active && movingSince != 0L && now - movingSince > 5_000L && Prefs.bool(ctx, Prefs.CHARGE_PIN, false) &&
-                Prefs.bool(ctx, Prefs.CHARGE_AUTO_CLOSE, true)) { Diag.log("Carga: resumo fechado (saiu dirigindo)"); close() }
+                Prefs.bool(ctx, Prefs.CHARGE_AUTO_CLOSE, false)) { Diag.log("Carga: resumo fechado (saiu dirigindo)"); close() }
             // sem sinal novo há um tempo: reavalia (o carro para de mandar quando a carga acaba)
             if (active && !simulating) reading?.let { feed(it) }
             if (active && SystemClock.elapsedRealtime() % 60_000L < 1_000L) save()
@@ -403,7 +403,7 @@ class ChargeView(c: Context, private val onEdit: () -> Unit, private val onClose
     /** escala no app: o tamanho dele (o painel de Portas é que se ajusta embaixo) */
     private val scale = .82f
     /** mesma margem dos painéis do app (18 dp): alinhado com o cartão do carro e com o painel de Portas */
-    private fun margin() = 18f * resources.displayMetrics.density
+    private fun margin() = Ui.dp(context, 18f)
     private fun top() = margin()
     /** onde o widget termina na tela (px), para o painel de Portas ficar logo abaixo */
     fun widgetBottom(): Float { val m = model ?: return 0f; return top() + ChargeArt.height(m) * width / TempArt.REF_W * scale }
@@ -415,7 +415,7 @@ class ChargeView(c: Context, private val onEdit: () -> Unit, private val onClose
         val m = model ?: return
         if (m.mode == ChargeModel.HIDDEN) return
         val k = width / TempArt.REF_W * scale
-        val x = if (mirror) margin() else width - margin() - ChargeArt.W * k
+        val x = if (mirror) margin() + Ui.insetLeft else width - margin() - Ui.insetRight - ChargeArt.W * k
         ChargeArt.draw(cv, m, k, x, top(), dark, TempArt.font, hits)
     }
 

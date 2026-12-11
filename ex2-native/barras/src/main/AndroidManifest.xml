@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- troca medidas do framework do Android (pacote "android") -->
+    <overlay android:targetPackage="android" android:priority="1" />
+    <application android:hasCode="false" android:label="EX2 Barras da central (emulador)" />
+</manifest>

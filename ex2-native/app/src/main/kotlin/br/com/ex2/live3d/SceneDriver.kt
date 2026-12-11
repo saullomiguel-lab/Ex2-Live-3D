@@ -27,6 +27,7 @@ class SceneDriver(context: Context, val world: World) :
     var onIgnitionOn: (() -> Unit)? = null
 
     fun start() {
+        activeDrivers.add(this)
         Prefs.get(ctx).registerOnSharedPreferenceChangeListener(this)
         WeatherSync.get(ctx).addListener(this)
         updateCarListening()
@@ -36,13 +37,18 @@ class SceneDriver(context: Context, val world: World) :
         applyScene()
         applyEnv()
         main.post(clock)
-        applyDemo()
+        syncDemo(ctx)
         ChargeMonitor.get(ctx).start()
     }
 
     fun stop() {
+        activeDrivers.remove(this)
         main.removeCallbacks(clock)
-        main.removeCallbacks(demo); main.removeCallbacks(driveCheck); main.removeCallbacks(idleCheck)
+        main.removeCallbacks(driveCheck)
+        if (activeDrivers.isEmpty()) {
+            sharedMain.removeCallbacks(sharedDemo)
+            sharedMain.removeCallbacks(sharedIdleCheck)
+        }
         LocalTelemetry.removeListener(teleListener)
         Prefs.get(ctx).unregisterOnSharedPreferenceChangeListener(this)
         WeatherSync.get(ctx).removeListener(this)
@@ -79,44 +85,65 @@ class SceneDriver(context: Context, val world: World) :
     /** velocidade e volante: serviço 8888 → sinais do carro → parado (o modo demonstração tem prioridade) */
     private fun pushMotion() {
         if (Prefs.bool(ctx, Prefs.DEMO, false)) return
-        val v = lastVehicle
-        val kmh = tele?.speedKmh ?: v?.speedKmh ?: 0f
-        val wheel = tele?.wheelDeg ?: v?.wheelDeg ?: 0f
-        val gear = tele?.gear ?: v?.gear
+        val now = android.os.SystemClock.elapsedRealtime()
+        val liveTele = if (LocalTelemetry.found && (now - LocalTelemetry.lastAt) < 5_000L) (tele ?: LocalTelemetry.last) else null
+        if (liveTele == null) tele = null
+        val v = lastVehicle ?: CarBridge.get(ctx).last
+        val kmh = liveTele?.speedKmh ?: v?.speedKmh ?: 0f
+        val wheel = liveTele?.wheelDeg ?: v?.wheelDeg ?: 0f
+        val gear = liveTele?.gear ?: v?.gear
         world.setMotion(if (gear == "R") -kmh else kmh, wheel)
         evalAuto(kmh, gear)
     }
 
     /* ---------- cenário automático: paisagem parado, estrada andando ---------- */
 
-    private var autoRoad = false
-    private var stoppedSince = 0L
-    private val idleCheck = Runnable { evalAuto(lastKmh, lastGear) }
-    private var lastKmh = 0f
-    private var lastGear: String? = null
-    /** teste no emulador: marcha simulada (adb … --es gear P) */
-    var debugGear: String? = null
+    private var autoRoad: Boolean
+        get() = sharedAutoRoad
+        set(v) { sharedAutoRoad = v }
+    private var stoppedSince: Long
+        get() = sharedStoppedSince
+        set(v) { sharedStoppedSince = v }
+    private var lastKmh: Float
+        get() = sharedLastKmh
+        set(v) { sharedLastKmh = v }
+    private var lastGear: String?
+        get() = sharedLastGear
+        set(v) { sharedLastGear = v }
+    /** teste no emulador: marcha simulada (adb … --es gear P), compartilhada entre tela e papel de parede */
+    var debugGear: String?
+        get() = sharedDebugGear
+        set(v) {
+            sharedDebugGear = v
+            evalAuto(lastKmh, lastGear)
+        }
 
     /**
-     * Andou (> 3 km/h) → estrada. Engatou P → paisagem na hora. Parado fora do P pelo tempo
+     * Andou (> 3 km/h) → estrada. Engatou P (parado) → paisagem na hora. Parado fora do P pelo tempo
      * escolhido nos ajustes (1, 3, 5 ou 10 min) → paisagem.
      */
     private fun evalAuto(kmh: Float, gearIn: String?) {
-        val gear = debugGear ?: gearIn
+        val dbg = sharedDebugGear
+        val gear = dbg ?: gearIn
         lastKmh = kmh; lastGear = gearIn
-        evalDriving(kmh)
+        for (d in activeDrivers.toList()) d.evalDriving(kmh)
         if (Prefs.str(ctx, Prefs.SCENE, "auto") != "auto") return
         val now = android.os.SystemClock.elapsedRealtime()
         when {
-            gear == "P" -> { stoppedSince = 0L; setAuto(false) }
-            Math.abs(kmh) > 3f -> { stoppedSince = 0L; setAuto(true) }
+            // simulação no emulador (adb --es gear P): prevalece mesmo com demoDrive ligado
+            dbg == "P" -> { stoppedSince = 0L; sharedMain.removeCallbacks(sharedIdleCheck); setAuto(false) }
+            // no carro real, velocidade > 3 km/h SEMPRE ativa estrada (mesmo se PARK_EX2/marcha atrasar ou travar em P)
+            Math.abs(kmh) > 3f -> { stoppedSince = 0L; sharedMain.removeCallbacks(sharedIdleCheck); setAuto(true) }
+            gear == "P" -> { stoppedSince = 0L; sharedMain.removeCallbacks(sharedIdleCheck); setAuto(false) }
             else -> {
                 if (stoppedSince == 0L) {
                     stoppedSince = now
                     // confere de novo na hora certa (o tempo pode ser de poucos segundos)
-                    main.removeCallbacks(idleCheck); main.postDelayed(idleCheck, Prefs.idleSecs(ctx) * 1000L + 300)
+                    sharedMain.removeCallbacks(sharedIdleCheck)
+                    sharedMain.postDelayed(sharedIdleCheck, Prefs.idleSecs(ctx) * 1000L + 300)
                 }
                 if (now - stoppedSince > Prefs.idleSecs(ctx) * 1000L) setAuto(false)
+                else if (world.isRoadMode != autoRoad) world.setRoadMode(autoRoad)
             }
         }
     }
@@ -142,41 +169,20 @@ class SceneDriver(context: Context, val world: World) :
     }
 
     private fun setAuto(road: Boolean) {
-        if (road == autoRoad) return
         autoRoad = road
-        world.setRoadMode(road)
-    }
-
-    /* ---------- modo demonstração: o carro "anda" sozinho (rodas, esterço, carroceria, faixas) ---------- */
-
-    private var demoT = 0f
-    private val demo = object : Runnable {
-        override fun run() {
-            demoT += .05f
-            // acelera até ~60 km/h, freia, para um pouco e repete; curvas suaves no meio
-            val cyc = demoT % 24f
-            val kmh = when {
-                cyc < 9f -> 60f * (cyc / 9f)
-                cyc < 15f -> 60f
-                cyc < 19f -> 60f * (1f - (cyc - 15f) / 4f)
-                else -> 0f
-            }
-            val wheel = if (cyc in 9f..15f) 14f * kotlin.math.sin((cyc - 9f) / 6f * 2f * Math.PI.toFloat()) else 0f
-            world.setMotion(kmh, wheel)
-            evalAuto(kmh, null)
-            main.postDelayed(this, 50)
+        if (world.isRoadMode != road) {
+            Diag.log("Cenário auto: ${if (road) "estrada" else "paisagem"} (v=${"%.1f".format(lastKmh)} km/h, marcha=${sharedDebugGear ?: lastGear ?: "?"})")
+            world.setRoadMode(road)
         }
     }
 
-    private fun applyDemo() {
-        main.removeCallbacks(demo)
-        if (Prefs.bool(ctx, Prefs.DEMO, false)) main.post(demo) else pushMotion()
-    }
-
-    private fun applyScene() {
+    fun applyScene() {
         when (Prefs.str(ctx, Prefs.SCENE, "auto")) {
             "estrada" -> world.setRoadMode(true)
-            "auto" -> world.setRoadMode(autoRoad)
+            "auto" -> {
+                evalAuto(lastKmh, lastGear)
+                if (world.isRoadMode != autoRoad) world.setRoadMode(autoRoad)
+            }
             else -> world.setRoadMode(false)
         }
         applyRoadTheme()
@@ -215,7 +221,7 @@ class SceneDriver(context: Context, val world: World) :
     }
 
     fun applyConfig() {
-        world.setConfig(Prefs.str(ctx, Prefs.TRIM, "pro"), Prefs.str(ctx, Prefs.PAINT, CarSpec.paints[0].id), Prefs.str(ctx, Prefs.PLATE, ""))
+        world.setConfig(Prefs.str(ctx, Prefs.TRIM, "pro"), Customize.effectivePaint(ctx), Prefs.str(ctx, Prefs.PLATE, ""))
     }
 
     /* ---------- horário ---------- */
@@ -275,17 +281,68 @@ class SceneDriver(context: Context, val world: World) :
 
     override fun onSharedPreferenceChanged(sp: SharedPreferences?, key: String?) {
         when (key) {
-            Prefs.TRIM, Prefs.PAINT, Prefs.PLATE -> applyConfig()
+            Prefs.TRIM, Prefs.PAINT, Prefs.PLATE, Customize.PREF_TUNE_PAINT, Customize.PREF_TUNE_ON -> applyConfig()
             Prefs.CAR_SYNC -> updateCarListening()
             Prefs.REFLECT, Prefs.QUALITY -> applyReflection()
             Prefs.T_MOUNTAINS, Prefs.T_MOUNT_MIRROR, Prefs.T_CLOUDS -> applyTests()
             Prefs.SCENE -> applyScene()
-            Prefs.DEMO -> applyDemo()
+            Prefs.IDLE_SECS -> { sharedMain.removeCallbacks(sharedIdleCheck); evalAuto(lastKmh, lastGear) }
+            Prefs.DEMO -> syncDemo(ctx)
             Prefs.AUTO_WEATHER, Prefs.MANUAL_WEATHER -> { WeatherSync.get(ctx).refresh(); applyEnv() }
             Prefs.AUTO_SUN, Prefs.DAWN, Prefs.DUSK, Prefs.HOUR -> applyEnv()
             // respondeu "Está chovendo aí?": o céu muda já; a pergunta apareceu/sumiu: as telas se atualizam
             Prefs.RAIN_OK, Prefs.RAIN_SNOOZE -> applyEnv()
             Prefs.RAIN_ASK -> main.post { onChange?.invoke() }
+        }
+    }
+
+    companion object {
+        /**
+         * Estado compartilhado do cenário automático e do modo demonstração: MainActivity e
+         * Live3DService criam cada um seu SceneDriver, mas comandam o mesmo World singleton.
+         * Manter um único estado + um único loop demo/idleCheck impede conflitos entre tela e papel de parede.
+         */
+        private val sharedMain = Handler(Looper.getMainLooper())
+        private val activeDrivers = LinkedHashSet<SceneDriver>()
+        private var sharedAutoRoad = false
+        private var sharedStoppedSince = 0L
+        private var sharedLastKmh = 0f
+        private var sharedLastGear: String? = null
+        private var sharedDebugGear: String? = null
+        private var sharedDemoT = 0f
+
+        private val sharedIdleCheck = Runnable {
+            activeDrivers.firstOrNull()?.evalAuto(sharedLastKmh, sharedLastGear)
+        }
+
+        private val sharedDemo = object : Runnable {
+            override fun run() {
+                val lead = activeDrivers.firstOrNull() ?: return
+                if (!Prefs.bool(lead.ctx, Prefs.DEMO, false)) return
+                sharedDemoT += .05f
+                // acelera até ~60 km/h, freia, para um pouco e repete; curvas suaves no meio
+                val cyc = sharedDemoT % 24f
+                val kmh = when {
+                    cyc < 9f -> 60f * (cyc / 9f)
+                    cyc < 15f -> 60f
+                    cyc < 19f -> 60f * (1f - (cyc - 15f) / 4f)
+                    else -> 0f
+                }
+                val wheel = if (cyc in 9f..15f) 14f * kotlin.math.sin((cyc - 9f) / 6f * 2f * Math.PI.toFloat()) else 0f
+                lead.world.setMotion(kmh, wheel)
+                lead.evalAuto(kmh, null)
+                sharedMain.postDelayed(this, 50)
+            }
+        }
+
+        private fun syncDemo(ctx: Context) {
+            sharedMain.removeCallbacks(sharedDemo)
+            if (activeDrivers.isEmpty()) return
+            if (Prefs.bool(ctx, Prefs.DEMO, false)) {
+                sharedMain.post(sharedDemo)
+            } else {
+                activeDrivers.firstOrNull()?.pushMotion()
+            }
         }
     }
 }

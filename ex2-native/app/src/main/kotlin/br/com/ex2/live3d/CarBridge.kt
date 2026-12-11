@@ -5,12 +5,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ServiceConnection
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
+import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 
 /** Estado do carro lido do VHAL. null = sinal desconhecido (não mexe na cena). */
 data class Vehicle(
@@ -35,25 +38,20 @@ data class ChargeReading(
 
 /**
  * Lê portas e luzes pelo VHAL (android.car / CarPropertyManager), tudo por reflexão: a biblioteca
- * android.car só existe na central. Sinais (EX Sapo Central, Geely EX2 Tools):
- *   DOOR_POS 0x16400B00 por área — 0x1 FL, 0x4 FR, 0x10 RL, 0x40 RR, 0x10000000 capô, 0x20000000 porta-malas;
- *            1 = aberta, 2 = fechada.  (confirmado no carro)
- * Luzes (documentação da central BR: o BCM manda tudo no quadro CAN 0x1F0, que o MCU repassa ao Android):
- *   alavanca da seta BCM_TURN_LEVER_STATUS 0x2140A205: 0 nada, 1 esquerda, 2 direita (o "sapo" usa: confirmado)
- *   lâmpadas das setas BODY_TURN_LEFT/RIGHT_SIGNAL_STATE 0x2140209C / 0x2140209D (piscam → detectado pelas trocas)
- *   pisca-alerta BCM_HazardSts 0x2140A632 e HAZARD_LIGHTS_STATE 0x11400E03
- *   farol HEADLIGHTS_STATE 0x11400E00, luz alta HIGH_BEAM_LIGHTS_STATE 0x11400E01 (valor de "aceso" a confirmar:
- *   padrão Android 0 desl./1 lig.; ECARX costuma usar 1 desl./2 lig. — decidido pelo que o sinal já mostrou)
- *   modo noturno NIGHT_MODE 0x21408015 (a central liga com o farol): plano B do farol
- *   antigos (sem efeito no EX2 BR, mantidos): setas 0x2140139C/D, combinada 0x21407105.
- * O modo guiado "Encontrar sinais das luzes" confirma tudo no carro e grava o mapeamento manual,
- * que tem prioridade sobre as suposições acima.
+ * android.car só existe na central. Todo IPC síncrono com o VHAL (setup, register, readInitial,
+ * poll, unregister/disconnect) roda na thread dedicada "ex2-vhal" para nunca travar a Main Thread;
+ * apenas snapshots imutáveis [Vehicle] são entregues aos listeners na Main Thread.
  */
 class CarBridge private constructor(c: Context) {
     fun interface Listener { fun onVehicle(v: Vehicle) }
 
     private val ctx = c.applicationContext
     private val main = Handler(Looper.getMainLooper())
+    private val vhalThread = HandlerThread("ex2-vhal").apply { start() }
+    private val vhal = Handler(vhalThread.looper)
+    private val connGen = AtomicInteger(0)
+    private val reportLock = Any()
+
     private val listeners = CopyOnWriteArrayList<Listener>()
     private val available = HashSet<Int>()
     private val resolved = LinkedHashMap<String, Int>()
@@ -63,19 +61,19 @@ class CarBridge private constructor(c: Context) {
     private val polled = ArrayList<Int>()
     private val pollFailed = HashSet<Int>()
 
-    private var car: Any? = null
-    private var propMgr: Any? = null
-    private var callback: Any? = null
-    private var connecting = false
-    private var connected = false
+    @Volatile private var car: Any? = null
+    @Volatile private var propMgr: Any? = null
+    @Volatile private var callback: Any? = null
+    @Volatile private var connecting = false
+    @Volatile private var connected = false
     private var retries = 0
-    var status = "desligado"; private set
+    @Volatile var status = "desligado"; private set
 
     private var headlights: Int? = null; private var highBeam: Int? = null; private var hazard: Int? = null
     private var turnState: Int? = null; private var ignition: Int? = null; private var combined: Int? = null
     private var leftLitAt = 0L; private var rightLitAt = 0L
     private var manualFarol: Boolean? = null; private var manualBrake: Boolean? = null; private var manualDrl: Boolean? = null
-    var last: Vehicle? = null; private set
+    @Volatile var last: Vehicle? = null; private set
 
     /* último valor de cada sinal, quando mudou (2 últimas trocas) e se já mostrou 0 (codificação 0/1) */
     private val values = HashMap<Int, Int>()
@@ -98,35 +96,43 @@ class CarBridge private constructor(c: Context) {
     /* ---------------- captura para o modo guiado ---------------- */
 
     class Sample(val at: Long, val key: String, val value: Int)
-    private var capture: ArrayList<Sample>? = null
+    @Volatile private var capture: MutableList<Sample>? = null
 
-    /** grava toda troca de qualquer sinal (assina todos os anunciados pela central) */
+    /** grava toda troca de qualquer sinal (assina todos os anunciados pela central, fora da Main Thread) */
     fun startCapture(): Boolean {
         if (!connected) return false
-        capture = ArrayList()
-        var n = 0
-        for (id in available) if (id !in resolved.values && register(id)) n++
-        // valores atuais de tudo que dá para ler, como ponto de partida
-        val pm = propMgr
-        if (pm != null) for (id in available) {
-            try {
-                val v = pm.javaClass.getMethod("getProperty", Int::class.java, Int::class.java).invoke(pm, id, 0)
-                if (v != null) onValue(v)
-            } catch (_: Throwable) { }
+        val list = Collections.synchronizedList(ArrayList<Sample>())
+        capture = list
+        val gen = connGen.get()
+        vhal.post {
+            if (connGen.get() != gen || !connected || capture !== list) return@post
+            var n = 0
+            val avail = synchronized(reportLock) { available.toList() }
+            val knownIds = synchronized(reportLock) { resolved.values.toHashSet() }
+            for (id in avail) if (id !in knownIds && register(id)) n++
+            // valores atuais de tudo que dá para ler, como ponto de partida
+            val pm = propMgr
+            if (pm != null) for (id in avail) {
+                if (connGen.get() != gen || capture !== list) return@post
+                try {
+                    val v = pm.javaClass.getMethod("getProperty", Int::class.java, Int::class.java).invoke(pm, id, 0)
+                    if (v != null) onValue(v)
+                } catch (_: Throwable) { }
+            }
+            Diag.vhal(ctx, "=== modo guiado: captura iniciada ($n extras)")
         }
-        Diag.vhal(ctx, "=== modo guiado: captura iniciada ($n extras)")
         return true
     }
 
     fun stopCapture(): List<Sample> {
         val c = capture ?: return emptyList()
         capture = null
-        return c
+        return synchronized(c) { ArrayList(c) }
     }
 
     val isConnected get() = connected
 
-    fun addListener(l: Listener) { listeners.add(l); last?.let { l.onVehicle(it) }; start() }
+    fun addListener(l: Listener) { if (l !in listeners) listeners.add(l); last?.let { l.onVehicle(it) }; start() }
     fun removeListener(l: Listener) { listeners.remove(l); if (listeners.isEmpty()) stop() }
 
     /* ---------------- conexão ---------------- */
@@ -134,135 +140,216 @@ class CarBridge private constructor(c: Context) {
     fun start() {
         if (connected || connecting || !Prefs.carSync(ctx)) return
         connecting = true
+        val gen = connGen.incrementAndGet()
         try {
             val carCls = Class.forName("android.car.Car")
+            var localCar: Any? = null
             val conn = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-                    try {
-                        propMgr = carCls.getMethod("getCarManager", String::class.java).invoke(car, "property")
-                        connected = true; connecting = false; retries = 0
-                        setup()
-                    } catch (t: Throwable) { fail("getCarManager(property): $t") }
+                    // todo o IPC com o VHAL roda na thread ex2-vhal (nunca trava a Main Thread)
+                    vhal.post {
+                        if (connGen.get() != gen) return@post
+                        val t0 = SystemClock.elapsedRealtime()
+                        try {
+                            val c = localCar ?: return@post
+                            propMgr = carCls.getMethod("getCarManager", String::class.java).invoke(c, "property")
+                            connected = true; connecting = false; retries = 0
+                            setup(gen)
+                            Diag.mark("Car: setup em background concluído em ${SystemClock.elapsedRealtime() - t0} ms")
+                        } catch (t: Throwable) { fail(gen, "getCarManager(property): $t") }
+                    }
                 }
                 override fun onServiceDisconnected(name: ComponentName?) {
-                    connected = false; status = "serviço do carro caiu, reconectando"
-                    Diag.log("Car: desconectado"); retryLater()
+                    vhal.post {
+                        if (connGen.get() != gen) return@post
+                        connected = false; status = "serviço do carro caiu, reconectando"
+                        Diag.log("Car: desconectado"); retryLater(gen)
+                    }
                 }
             }
-            car = carCls.getMethod("createCar", Context::class.java, ServiceConnection::class.java).invoke(null, ctx, conn)
-            carCls.getMethod("connect").invoke(car)
+            val instanceCar = carCls.getMethod("createCar", Context::class.java, ServiceConnection::class.java).invoke(null, ctx, conn)
+            localCar = instanceCar
+            car = instanceCar
+            carCls.getMethod("connect").invoke(instanceCar)
             status = "conectando ao serviço do carro"
         } catch (e: ClassNotFoundException) {
             connecting = false; status = "android.car indisponível (não é a central do carro)"; Diag.log("Car: $status")
-        } catch (t: Throwable) { fail("createCar/connect: $t") }
+        } catch (t: Throwable) { fail(gen, "createCar/connect: $t") }
     }
 
     fun stop() {
+        val stopGen = connGen.incrementAndGet()
+        connected = false
+        connecting = false
+        status = "desligado"
+        val oldCar = car
+        car = null
         main.removeCallbacksAndMessages(null)
-        try {
-            if (propMgr != null && callback != null) resolved.values.toList().forEach { unregister(it) }
-            car?.let { it.javaClass.getMethod("disconnect").invoke(it) }
-        } catch (_: Throwable) { }
-        car = null; propMgr = null; connected = false; connecting = false; status = "desligado"
+        vhal.removeCallbacks(poll)
+        vhal.removeCallbacks(tick)
+        vhal.post {
+            val pm = propMgr
+            val cb = callback
+            val ids = synchronized(reportLock) { resolved.values.toList() }
+            if (connGen.get() == stopGen) {
+                propMgr = null
+                values.clear(); floats.clear(); changes.clear(); sawZero.clear()
+                polled.clear(); pollFailed.clear(); floatPolled.clear()
+                doors.clear()
+                headlights = null; highBeam = null; hazard = null
+                turnState = null; ignition = null; combined = null
+                last = null
+            }
+            try {
+                if (pm != null && cb != null) ids.forEach { unregister(pm, cb, it) }
+                oldCar?.let { it.javaClass.getMethod("disconnect").invoke(it) }
+            } catch (_: Throwable) { }
+        }
     }
 
-    fun reloadManualMap() { if (connected) { stop(); start() } }
+    fun reloadManualMap() {
+        if (connected || connecting) {
+            stop()
+            vhal.post { main.post { start() } }
+        }
+    }
 
-    private fun fail(why: String) { connecting = false; status = "erro: $why"; Diag.log("Car: $why"); retryLater() }
+    private fun fail(gen: Int, why: String) {
+        if (connGen.get() != gen) return
+        connecting = false; status = "erro: $why"; Diag.log("Car: $why"); retryLater(gen)
+    }
 
-    private fun retryLater() {
+    private fun retryLater(gen: Int) {
         if (retries++ > 8 || listeners.isEmpty()) return
-        main.postDelayed({ stop(); start() }, minOf(30000L, 2000L * retries))
+        val delay = minOf(30000L, 2000L * retries)
+        main.postDelayed({
+            if (connGen.get() != gen || listeners.isEmpty()) return@postDelayed
+            stop()
+            vhal.post { main.post { start() } }
+        }, delay)
     }
 
-    /* ---------------- propriedades ---------------- */
+    /* ---------------- propriedades (sempre na thread ex2-vhal) ---------------- */
 
-    private fun setup() {
-        available.clear(); resolved.clear()
+    private fun setup(gen: Int) {
+        val pm = propMgr ?: return
+        values.clear(); floats.clear(); changes.clear(); sawZero.clear()
+        pollFailed.clear(); floatPolled.clear()
+        synchronized(reportLock) { available.clear(); resolved.clear() }
+        val found = ArrayList<Int>()
         try {
-            val list = propMgr!!.javaClass.getMethod("getPropertyList").invoke(propMgr) as List<*>
-            for (cfg in list) available.add(cfg!!.javaClass.getMethod("getPropertyId").invoke(cfg) as Int)
+            val list = pm.javaClass.getMethod("getPropertyList").invoke(pm) as List<*>
+            for (cfg in list) found.add(cfg!!.javaClass.getMethod("getPropertyId").invoke(cfg) as Int)
         } catch (t: Throwable) { Diag.log("Car: getPropertyList falhou: $t") }
-        Diag.log("Car: ${available.size} propriedades no VHAL")
-        resolved["DOOR_POS"] = DOOR_POS
-        resolved["TURN_LEFT_LAMP"] = TURN_LEFT
-        resolved["TURN_RIGHT_LAMP"] = TURN_RIGHT
-        resolved["TURN_COMBINED"] = TURN_COMBINED
-        putSystem("HEADLIGHTS_STATE", 0x0E00); putSystem("HIGH_BEAM_LIGHTS_STATE", 0x0E01)
-        putSystem("HAZARD_LIGHTS_STATE", 0x0E03); putSystem("TURN_SIGNAL_STATE", 0x0408); putSystem("IGNITION_STATE", 0x0409)
-        // documentação da central BR: assina mesmo que não apareçam na lista (sem assinatura → consulta)
-        resolved.putIfAbsent("HEADLIGHTS_STATE", HEADLIGHTS)
-        resolved.putIfAbsent("HIGH_BEAM_LIGHTS_STATE", HIGH_BEAM)
-        resolved.putIfAbsent("HAZARD_LIGHTS_STATE", HAZARD_AOSP)
-        resolved["TURN_LEVER"] = TURN_LEVER
-        resolved["BODY_TURN_LEFT"] = BODY_TURN_LEFT
-        resolved["BODY_TURN_RIGHT"] = BODY_TURN_RIGHT
-        resolved["BCM_HAZARD"] = BCM_HAZARD
-        resolved["NIGHT_MODE"] = NIGHT_MODE
-        resolved["HIGH_BEAM_EX2"] = HIGH_BEAM_EX2
-        // movimento (padrão Android): velocidade m/s, ângulo de esterço, marcha
-        resolved["PERF_VEHICLE_SPEED"] = SPEED
-        resolved["PERF_STEERING_ANGLE"] = STEER
-        resolved["GEAR_SELECTION"] = GEAR
-        // achados no log do carro do usuário (vhal-log.txt, 10/11/2026, 2h45 rodando)
-        resolved["FREIO_EX2"] = BRAKE_EX2
-        resolved["MARCHA_EX2"] = GEAR_EX2
-        resolved["EM_P_EX2"] = PARK_EX2
-        resolved["VOLANTE_EX2"] = STEER_EX2
-        resolved["FAROL_BAIXO_EX2"] = LOW_BEAM_EX2
-        resolved["DRL_EX2"] = DRL_EX2
-        resolved["AC_AMBIENT_TEMP"] = AC_AMBIENT
-        resolved.putIfAbsent("IGNITION_STATE", IGNITION)
-        // carregamento (sinais lidos pelo app geelybattery 0.3.0; ver catálogo, seção 8)
-        resolved["CARGA_POTENCIA"] = CHG_POWER
-        resolved["CARGA_TENSAO"] = CHG_VOLT
-        resolved["CARGA_CORRENTE"] = CHG_CURR
-        resolved["CARGA_TEMPO"] = CHG_TIME
-        resolved["CARGA_DC"] = CHG_DC
-        resolved["CARGA_ESTADO"] = CHG_STATE
-        resolved["CARGA_PLUGUE"] = CHG_PLUG
-        resolved["BATERIA_PCT"] = SOC_PCT
-        resolved["HODOMETRO"] = ODOMETER
-        // em que banco fica o motorista (países com volante à direita: o app espelha os painéis)
-        resolved["BANCO_MOTORISTA"] = DRIVER_SEAT
-        loadManualMap()
+        if (connGen.get() != gen) return
+        synchronized(reportLock) { available.addAll(found) }
+        Diag.log("Car: ${found.size} propriedades no VHAL")
+        synchronized(reportLock) {
+            resolved["DOOR_POS"] = DOOR_POS
+            resolved["TURN_LEFT_LAMP"] = TURN_LEFT
+            resolved["TURN_RIGHT_LAMP"] = TURN_RIGHT
+            resolved["TURN_COMBINED"] = TURN_COMBINED
+            putSystem("HEADLIGHTS_STATE", 0x0E00); putSystem("HIGH_BEAM_LIGHTS_STATE", 0x0E01)
+            putSystem("HAZARD_LIGHTS_STATE", 0x0E03); putSystem("TURN_SIGNAL_STATE", 0x0408); putSystem("IGNITION_STATE", 0x0409)
+            // documentação da central BR: assina mesmo que não apareçam na lista (sem assinatura → consulta)
+            resolved.putIfAbsent("HEADLIGHTS_STATE", HEADLIGHTS)
+            resolved.putIfAbsent("HIGH_BEAM_LIGHTS_STATE", HIGH_BEAM)
+            resolved.putIfAbsent("HAZARD_LIGHTS_STATE", HAZARD_AOSP)
+            resolved["TURN_LEVER"] = TURN_LEVER
+            resolved["BODY_TURN_LEFT"] = BODY_TURN_LEFT
+            resolved["BODY_TURN_RIGHT"] = BODY_TURN_RIGHT
+            resolved["BCM_HAZARD"] = BCM_HAZARD
+            resolved["NIGHT_MODE"] = NIGHT_MODE
+            resolved["HIGH_BEAM_EX2"] = HIGH_BEAM_EX2
+            // movimento (padrão Android): velocidade m/s, ângulo de esterço, marcha
+            resolved["PERF_VEHICLE_SPEED"] = SPEED
+            resolved["PERF_STEERING_ANGLE"] = STEER
+            resolved["GEAR_SELECTION"] = GEAR
+            // achados no log do carro do usuário (vhal-log.txt, 10/11/2026, 2h45 rodando)
+            resolved["FREIO_EX2"] = BRAKE_EX2
+            resolved["MARCHA_EX2"] = GEAR_EX2
+            resolved["EM_P_EX2"] = PARK_EX2
+            resolved["VOLANTE_EX2"] = STEER_EX2
+            resolved["FAROL_BAIXO_EX2"] = LOW_BEAM_EX2
+            resolved["DRL_EX2"] = DRL_EX2
+            resolved["AC_AMBIENT_TEMP"] = AC_AMBIENT
+            resolved.putIfAbsent("IGNITION_STATE", IGNITION)
+            // carregamento (sinais lidos pelo app geelybattery 0.3.0; ver catálogo, seção 8)
+            resolved["CARGA_POTENCIA"] = CHG_POWER
+            resolved["CARGA_TENSAO"] = CHG_VOLT
+            resolved["CARGA_CORRENTE"] = CHG_CURR
+            resolved["CARGA_TEMPO"] = CHG_TIME
+            resolved["CARGA_DC"] = CHG_DC
+            resolved["CARGA_ESTADO"] = CHG_STATE
+            resolved["CARGA_PLUGUE"] = CHG_PLUG
+            resolved["BATERIA_PCT"] = SOC_PCT
+            resolved["HODOMETRO"] = ODOMETER
+            // em que banco fica o motorista (países com volante à direita: o app espelha os painéis)
+            resolved["BANCO_MOTORISTA"] = DRIVER_SEAT
+            loadManualMap()
+        }
         polled.clear()
-        for ((name, id) in resolved) {
+        val pairs = synchronized(reportLock) { resolved.entries.map { it.key to it.value } }
+        for ((name, id) in pairs) {
+            if (connGen.get() != gen) return
             val ok = register(id)
             if (!ok && id != DOOR_POS) polled.add(id)
             Diag.log("Car: $name 0x${Integer.toHexString(id)}" + if (ok) " assinado" else " sem assinatura → consulta a cada $POLL_MS ms")
             readInitial(id)
         }
-        if (Prefs.bool(ctx, Prefs.DIAG_RECORD, false)) recordAll()
-        status = "conectado · ${resolved.size} sinais" + if (polled.isEmpty()) "" else " (${polled.size} por consulta)"
-        main.removeCallbacks(poll)
-        if (polled.isNotEmpty()) main.postDelayed(poll, POLL_MS)
+        if (connGen.get() != gen) return
+        if (Prefs.bool(ctx, Prefs.DIAG_RECORD, false)) recordAll(gen)
+        status = "conectado · ${pairs.size} sinais" + if (polled.isEmpty()) "" else " (${polled.size} por consulta)"
+        vhal.removeCallbacks(poll)
+        if (polled.isNotEmpty()) vhal.postDelayed(poll, POLL_MS)
         emit()
     }
 
     private val floatPolled = HashSet<Int>()
+
+    /**
+     * métodos achados por reflexão, guardados por classe: procurar a cada leitura (getMethod copia a
+     * lista de métodos) pesava com velocidade e volante chegando ~10 vezes por segundo
+     */
+    private class Getters(val cls: Class<*>, val int: Method?, val float: Method?)
+    @Volatile private var getterCache: Getters? = null
+    private fun getters(pm: Any): Getters {
+        getterCache?.let { if (it.cls === pm.javaClass) return it }
+        fun find(name: String) = try { pm.javaClass.getMethod(name, Int::class.java, Int::class.java) } catch (_: Throwable) { null }
+        return Getters(pm.javaClass, find("getIntProperty"), find("getFloatProperty")).also { getterCache = it }
+    }
+
+    private class ValueGetters(val cls: Class<*>, val id: Method, val area: Method, val value: Method, val status: Method?)
+    @Volatile private var valueCache: ValueGetters? = null
+    private fun valueGetters(c: Class<*>): ValueGetters {
+        valueCache?.let { if (it.cls === c) return it }
+        return ValueGetters(c, c.getMethod("getPropertyId"), c.getMethod("getAreaId"), c.getMethod("getValue"),
+            try { c.getMethod("getStatus") } catch (_: Throwable) { null }).also { valueCache = it }
+    }
 
     private val poll: Runnable = object : Runnable {
         override fun run() {
             val pm = propMgr ?: return
             if (!connected || listeners.isEmpty()) return
             for (id in polled) {
+                if (!connected) return
                 try {
                     // sinais do tipo número com vírgula (velocidade, temperatura) têm consulta própria
                     val float = (id and 0x00FF0000) == 0x00600000 || id in floatPolled
+                    val g = getters(pm)
                     val v = try {
-                        pm.javaClass.getMethod(if (float) "getFloatProperty" else "getIntProperty", Int::class.java, Int::class.java).invoke(pm, id, 0)
+                        (if (float) g.float else g.int)!!.invoke(pm, id, 0)
                     } catch (t: Throwable) {
                         // o volante do EX2 (0x101000) é número com vírgula sem o tipo no código: tenta do outro jeito
                         if (float) throw t
-                        pm.javaClass.getMethod("getFloatProperty", Int::class.java, Int::class.java).invoke(pm, id, 0).also { floatPolled.add(id) }
+                        g.float!!.invoke(pm, id, 0).also { floatPolled.add(id) }
                     }
                     handle(id, 0, v, 0)
                 } catch (t: Throwable) {
                     if (pollFailed.add(id)) Diag.log("Car: consulta 0x${Integer.toHexString(id)} falhou: ${cause(t)}")
                 }
             }
-            main.postDelayed(this, POLL_MS)
+            if (connected && listeners.isNotEmpty()) vhal.postDelayed(this, POLL_MS)
         }
     }
 
@@ -294,15 +381,20 @@ class CarBridge private constructor(c: Context) {
         }
     }
 
-    private fun recordAll() {
+    private fun recordAll(gen: Int) {
         var n = 0
-        for (id in available) if (id !in resolved.values && register(id)) n++
+        val avail = synchronized(reportLock) { available.toList() }
+        val known = synchronized(reportLock) { resolved.values.toHashSet() }
+        for (id in avail) {
+            if (connGen.get() != gen) return
+            if (id !in known && register(id)) n++
+        }
         Diag.vhal(ctx, "=== gravação iniciada: $n propriedades extras")
         Diag.log("Diagnóstico: gravando $n propriedades extras em ${Diag.vhalFile(ctx)}")
     }
 
     private fun register(id: Int): Boolean = try {
-        val pm = propMgr!!
+        val pm = propMgr ?: return false
         val (cbCls, reg) = try {
             val c = Class.forName("android.car.hardware.property.CarPropertyManager\$CarPropertyEventCallback")
             c to pm.javaClass.getMethod("registerCallback", c, Int::class.java, Float::class.java)
@@ -317,16 +409,16 @@ class CarBridge private constructor(c: Context) {
         Diag.log("Car: registro 0x${Integer.toHexString(id)} falhou: ${cause(t)}"); false
     }
 
-    private fun unregister(id: Int) {
+    private fun unregister(pm: Any, cb: Any, id: Int) {
         try {
-            propMgr!!.javaClass.methods.firstOrNull { (it.name == "unregisterCallback" || it.name == "unregisterListener") && it.parameterTypes.size == 2 }
-                ?.invoke(propMgr, callback, id)
+            pm.javaClass.methods.firstOrNull { (it.name == "unregisterCallback" || it.name == "unregisterListener") && it.parameterTypes.size == 2 }
+                ?.invoke(pm, cb, id)
         } catch (_: Throwable) { }
     }
 
     private fun proxy(iface: Class<*>): Any = Proxy.newProxyInstance(iface.classLoader, arrayOf(iface)) { p, m: Method, args ->
         when (m.name) {
-            "onChangeEvent" -> { val v = args[0]; main.post { onValue(v) }; null }
+            "onChangeEvent" -> { val v = args[0]; vhal.post { onValue(v) }; null }
             "onErrorEvent" -> { Diag.log("Car: erro prop 0x${Integer.toHexString(args[0] as Int)} área ${args[1]}"); null }
             "hashCode" -> System.identityHashCode(p)
             "equals" -> p === args[0]
@@ -348,11 +440,11 @@ class CarBridge private constructor(c: Context) {
 
     private fun onValue(v: Any) {
         try {
-            val c = v.javaClass
-            val id = c.getMethod("getPropertyId").invoke(v) as Int
-            val area = c.getMethod("getAreaId").invoke(v) as Int
-            val value = c.getMethod("getValue").invoke(v)
-            val st = try { c.getMethod("getStatus").invoke(v) as Int } catch (_: Throwable) { 0 }
+            val g = valueGetters(v.javaClass)
+            val id = g.id.invoke(v) as Int
+            val area = g.area.invoke(v) as Int
+            val value = g.value.invoke(v)
+            val st = try { g.status?.invoke(v) as? Int ?: 0 } catch (_: Throwable) { 0 }
             handle(id, area, value, st)
         } catch (_: Throwable) { }
     }
@@ -361,14 +453,16 @@ class CarBridge private constructor(c: Context) {
         val key = "0x${Integer.toHexString(id)}" + if (area != 0) "/0x${Integer.toHexString(area)}" else ""
         val shown = value.toString()
         val withStatus = shown + if (st != 0) " (status $st)" else ""
-        if (withStatus != lastValues[key]) {
-            // velocidade e volante mudam ~10 vezes por segundo: no registro, no máximo uma linha a cada 5 s
-            if (lastValues.containsKey(key) && id in resolved.values) {
-                if (id in FAST_IDS) Diag.logThrottled(key, 5000L, "Sinal $key → $withStatus") else Diag.log("Sinal $key → $withStatus")
+        synchronized(reportLock) {
+            if (withStatus != lastValues[key]) {
+                // velocidade e volante mudam ~10 vezes por segundo: no registro, no máximo uma linha a cada 5 s
+                if (lastValues.containsKey(key) && id in resolved.values) {
+                    if (id in FAST_IDS) Diag.logThrottled(key, 5000L, "Sinal $key → $withStatus") else Diag.log("Sinal $key → $withStatus")
+                }
+                lastValues.remove(key); lastValues[key] = withStatus
+                if (lastValues.size > 400) lastValues.remove(lastValues.keys.first())
+                if (Prefs.bool(ctx, Prefs.DIAG_RECORD, false)) Diag.vhal(ctx, "$key = $shown (status $st)")
             }
-            lastValues.remove(key); lastValues[key] = withStatus
-            if (lastValues.size > 400) lastValues.remove(lastValues.keys.first())
-            if (Prefs.bool(ctx, Prefs.DIAG_RECORD, false)) Diag.vhal(ctx, "$key = $shown (status $st)")
         }
         val iv = toInt(value)
         val now = SystemClock.elapsedRealtime()
@@ -383,7 +477,7 @@ class CarBridge private constructor(c: Context) {
             values[id] = iv
             if (iv == 0) sawZero.add(id)
         }
-        // a IHU629G entrega quase tudo com status 3 (ECARX); portas e luzes valem com qualquer status
+        // a IHU629G entrega quase tudo com status 3 (ECARX); portas, luzes e movimento valem com qualquer status
         val always = id == DOOR_POS || id == TURN_LEFT || id == TURN_RIGHT || id == TURN_COMBINED || id in LIGHT_IDS || id in manual
         if (st != 0 && st != 3 && !always) return
         when {
@@ -450,7 +544,15 @@ class CarBridge private constructor(c: Context) {
         // (2.8.1: sinal invertido — no carro, virando para um lado as rodas do 3D iam para o outro)
         val wheel = floats[STEER_EX2]?.let { (it / STEER_RATIO).coerceIn(-35f, 35f) } ?: floats[STEER]?.let { it.coerceIn(-35f, 35f) }
         val g = values[GEAR_EX2] ?: values[GEAR]
-        val gear = if (values[PARK_EX2] == 1) "P" else when (g) { 4 -> "P"; 2 -> "R"; 1 -> "N"; null -> null; else -> if (g >= 8) "D" else null }
+        val gStr = when (g) { 4 -> "P"; 2 -> "R"; 1 -> "N"; null -> null; else -> if (g >= 8) "D" else null }
+        // PARK_EX2 só indica "P" quando o carro está parado (< 2 km/h) e GEAR_EX2 não afirma D/R/N:
+        // evita que um sinal PARK_EX2 travado em 1 impeça o modo Estrada automático
+        val gear = when {
+            gStr != null && gStr != "P" -> gStr
+            (speed ?: 0f) > 2f -> gStr?.takeIf { it != "P" }
+            values[PARK_EX2] == 1 -> "P"
+            else -> gStr
+        }
         // temperatura externa: só AC_AMBIENT_TEMP (inteiro; °C = (valor − 80) / 2) — o mesmo número da barra do
         // carro. Os dois sinais antigos (0x24120400 / 0x404000) NÃO são a externa: no log de 17/11 marcavam
         // 60–67 °C rodando (temperatura de algum componente). Sem o sinal certo, vale a da internet.
@@ -460,20 +562,27 @@ class CarBridge private constructor(c: Context) {
             values[CHG_STATE], values[CHG_PLUG], num(SOC_PCT)?.takeIf { it > 0f && it <= 100f }, num(ODOMETER))
         val v = Vehicle(LinkedHashMap(doors), signal, farol, drl, brake, high, speed, wheel, gear, steadyOn(NIGHT_MODE),
             outside?.takeIf { it > -60f && it < 80f }, ignition?.let { it >= 4 }, charge)
-        if (v != last) { last = v; listeners.forEach { l -> Guard.run("sinais do carro → cena") { l.onVehicle(v) } } }
-        main.removeCallbacks(tick)
+        if (v != last) {
+            last = v
+            main.post {
+                listeners.forEach { l -> Guard.run("sinais do carro → cena") { l.onVehicle(v) } }
+            }
+        }
+        vhal.removeCallbacks(tick)
         // reavalia sozinho enquanto algo pisca (o pisca "acaba" quando o sinal para de trocar)
-        if (left || right || hazardOn) main.postDelayed(tick, 250)
+        if (left || right || hazardOn) vhal.postDelayed(tick, 250)
     }
 
     /** texto para a tela Diagnóstico */
-    fun report() = buildString {
-        append("Status: ").append(status).append('\n')
-        append("Propriedades anunciadas: ").append(available.size).append('\n')
-        resolved.forEach { (k, v) -> append("  ").append(k).append(" = 0x").append(Integer.toHexString(v)).append('\n') }
-        append("Último estado: ").append(last ?: "—").append('\n')
-        append("Valores recentes:\n")
-        lastValues.entries.toList().takeLast(40).asReversed().forEach { append("  ").append(it.key).append(" = ").append(it.value).append('\n') }
+    fun report() = synchronized(reportLock) {
+        buildString {
+            append("Status: ").append(status).append('\n')
+            append("Propriedades anunciadas: ").append(available.size).append('\n')
+            resolved.forEach { (k, v) -> append("  ").append(k).append(" = 0x").append(Integer.toHexString(v)).append('\n') }
+            append("Último estado: ").append(last ?: "—").append('\n')
+            append("Valores recentes:\n")
+            lastValues.entries.toList().takeLast(40).asReversed().forEach { append("  ").append(it.key).append(" = ").append(it.value).append('\n') }
+        }
     }
 
     companion object {
@@ -530,7 +639,7 @@ class CarBridge private constructor(c: Context) {
         /** sinais que chegam muitas vezes por segundo (registro resumido) */
         val FAST_IDS = setOf(SPEED, STEER, STEER_EX2, CHG_POWER, CHG_VOLT, CHG_CURR, CHG_TIME, ODOMETER, SOC_PCT)
         val LIGHT_IDS = setOf(TURN_LEVER, BODY_TURN_LEFT, BODY_TURN_RIGHT, BCM_HAZARD, NIGHT_MODE, HEADLIGHTS, HIGH_BEAM, HAZARD_AOSP, HIGH_BEAM_EX2,
-            BRAKE_EX2, GEAR_EX2, PARK_EX2, STEER_EX2, LOW_BEAM_EX2, AC_AMBIENT, SOC_PCT, DRIVER_SEAT)
+            SPEED, GEAR, BRAKE_EX2, GEAR_EX2, PARK_EX2, STEER_EX2, LOW_BEAM_EX2, AC_AMBIENT, SOC_PCT, DRIVER_SEAT)
         /** nomes para a tela do modo guiado */
         val KNOWN = mapOf(TURN_LEVER to "alavanca da seta", BODY_TURN_LEFT to "lâmpada seta esq.", BODY_TURN_RIGHT to "lâmpada seta dir.",
             BCM_HAZARD to "pisca-alerta (BCM)", HAZARD_AOSP to "pisca-alerta (padrão)", HEADLIGHTS to "farol (padrão)",

@@ -23,6 +23,13 @@ FLAGS = ["-kn", "-km", "-ke", "-vpf", "-vtf", "-vnf"]       # os mesmos do car.g
 #  SUAVE (sem -sa: preserva bordas e silhueta) no resto que não é protegido.
 import re
 # (suspensão fica no nível suave: aparece um pouco dentro das caixas de roda)
+# EXT_12 = forro do frontamalas: aparece com o capô aberto; depois de gerar, trocar pela banheira do
+# modelo do painel: ipk_tub_blender.py (gera tub.json) e fix_frunk.py car.glb tub.json; depois as
+# portas (pose_open.py faz a cópia de portas abertas; ipk_doors_blender.py + fix_doors.py car.glb
+# doors.json), fix_sided.py car.glb (peças finas vistas por trás), a tampa do EX2 (o modelo é do E2:
+# geely_tailgate_blender.py com o E22H.glb e o E22H_Trunk_parts.glb do showroom da Geely, depois
+# fix_tailgate.py car.glb tailgate.json) e por fim pack_glb.py car.glb.
+# A cabine (interior.glb) é à parte: ipk_interior_blender.py + fix_interior.py.
 HIDDEN = re.compile(r"^E22H_(Door_(FL|FR|RL|RR)_Body_(?!2$)\d+|shachepian(_\d+)?|EXT_12|"
                     r"Windshield_wiper_\d+|qiankou|Interior.*)$")
 

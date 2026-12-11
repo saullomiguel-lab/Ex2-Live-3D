@@ -1,7 +1,10 @@
 ﻿# Compila o EX2 Live 3D nativo (Kotlin + Filament) e assina com a chave de plataforma da central.
 # O aapt2 do Android não aceita acentos no caminho ("Projeto Padrão"): compila numa cópia ASCII.
-# Saída: dist\EX2-Live3D-<versão>.apk
-param([switch]$Clean, [switch]$Emu)
+# Saída: dist\EX2-Live3D-<versão>.apk  (com -Probe: a sonda do espelhamento, dist\EX2-Sonda-<versão>.apk;
+#  com -Inicio: a tela inicial com os 4 cartões da central, dist\EX2-Inicio-<versão>.apk;
+#  com -Barras: as barras do Android com a espessura das da central, dist\EX2-Barras-<versão>.apk; os dois só para o emulador)
+param([switch]$Clean, [switch]$Emu, [switch]$Probe, [switch]$Inicio, [switch]$Barras)
+$module = if ($Probe) { 'probe' } elseif ($Inicio) { 'inicio' } elseif ($Barras) { 'barras' } else { 'app' }
 $ErrorActionPreference = 'Stop'
 
 $root = $PSScriptRoot
@@ -36,7 +39,7 @@ Add-Content -Encoding ascii (Join-Path $work 'gradle.properties') "`norg.gradle.
 Step 'gradle assembleRelease'
 Push-Location $work
 try {
-    $tasks = @('assembleRelease', '--console=plain', '--warning-mode=summary')
+    $tasks = @(":${module}:assembleRelease", '--console=plain', '--warning-mode=summary')
     if ($Clean) { $tasks = @('clean') + $tasks }
     if ($Emu) { $tasks += '-Pemu' }
     & $gradle @tasks
@@ -49,9 +52,9 @@ try {
 }
 
 Step 'assinar (chave de plataforma AOSP = chave da IHU629G)'
-$unsigned = Get-ChildItem (Join-Path $work 'app\build\outputs\apk\release') -Filter *.apk | Select-Object -First 1
-# chaves de plataforma (platform.pk8 + platform.x509.pem): variável EX2_KEYS, ou ex2-native\keys, ou ex2-wallpaper\keys
-$keys = if ($env:EX2_KEYS) { $env:EX2_KEYS } elseif (Test-Path (Join-Path $root 'keys\platform.pk8')) { Join-Path $root 'keys' } else { Join-Path $proj 'ex2-wallpaper\keys' }
+$unsigned = Get-ChildItem (Join-Path $work "$module\build\outputs\apk\release") -Filter *.apk | Select-Object -First 1
+# chaves de plataforma (platform.pk8 + platform.x509.pem): variável EX2_KEYS, ou ex2-native\keys, ou keys (raiz do projeto), ou ex2-wallpaper\keys
+$keys = if ($env:EX2_KEYS) { $env:EX2_KEYS } elseif (Test-Path (Join-Path $root 'keys\platform.pk8')) { Join-Path $root 'keys' } elseif (Test-Path (Join-Path $proj 'keys\platform.pk8')) { Join-Path $proj 'keys' } else { Join-Path $proj 'ex2-wallpaper\keys' }
 if (-not (Test-Path (Join-Path $keys 'platform.pk8'))) { throw "faltam as chaves de plataforma em $keys (veja o README)" }
 $tmpKeys = Join-Path $work 'keys'
 New-Item -ItemType Directory -Force $tmpKeys | Out-Null
@@ -66,8 +69,9 @@ $ErrorActionPreference = 'Continue'
 $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { throw 'apksigner falhou' }
 
-$gradleFile = Get-Content (Join-Path $root 'app\build.gradle.kts') -Raw
+$gradleFile = Get-Content (Join-Path $root "$module\build.gradle.kts") -Raw
 $version = [regex]::Match($gradleFile, 'versionName\s*=\s*"([^"]+)"').Groups[1].Value
-$apk = Join-Path $dist ("EX2-Live3D-$version" + $(if ($Emu) { '-emu' } else { '' }) + '.apk')
+$prefix = if ($Probe) { 'EX2-Sonda' } elseif ($Inicio) { 'EX2-Inicio' } elseif ($Barras) { 'EX2-Barras' } else { 'EX2-Live3D' }
+$apk = Join-Path $dist ("$prefix-$version" + $(if ($Emu -and $module -eq 'app') { '-emu' } else { '' }) + '.apk')
 Copy-Item -Force $signed $apk
 Write-Host ("APK pronto: {0} ({1} MB)" -f $apk, [math]::Round((Get-Item $apk).Length / 1MB, 1)) -ForegroundColor Green

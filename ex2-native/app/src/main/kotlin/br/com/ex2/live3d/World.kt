@@ -34,9 +34,16 @@ import kotlin.math.sqrt
  * a mesma cena, cada um com sua câmera. Tudo roda na thread principal.
  */
 class World private constructor(val ctx: Context) {
-    val engine: Engine = Engine.create()
+    private val tWorld0 = android.os.SystemClock.elapsedRealtime()
+    val engine: Engine = run {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        Engine.create().also { Diag.mark("Cena: Engine.create (${android.os.SystemClock.elapsedRealtime() - t0} ms)") }
+    }
     val scene: Scene = engine.createScene()
-    val mats = Materials(ctx, engine)
+    val mats = run {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        Materials(ctx, engine).also { Diag.mark("Cena: Materials (${android.os.SystemClock.elapsedRealtime() - t0} ms)") }
+    }
     private val em = EntityManager.get()
     private val tm = engine.transformManager
     private val rm = engine.renderableManager
@@ -45,9 +52,9 @@ class World private constructor(val ctx: Context) {
     /** muda sempre que algo visível muda: as telas redesenham */
     var version = 0L
         private set
-    /** telas abertas: acordam quando a cena muda */
-    val listeners = LinkedHashSet<() -> Unit>()
-    private fun touch() { version++; for (l in listeners.toList()) l() }
+    /** telas abertas: acordam quando a cena muda (cópia na escrita: percorrer não aloca, e uma tela pode sair no meio) */
+    val listeners = java.util.concurrent.CopyOnWriteArraySet<() -> Unit>()
+    private fun touch() { version++; for (l in listeners) l() }
 
     /** chuva/raios pedem animação contínua (as telas decidem quanto e a quantos fps) */
     var ambient = false
@@ -90,17 +97,14 @@ class World private constructor(val ctx: Context) {
     private var groundMi = mats.ground.createInstance()
     private var groundFresh = false
     private val groundEntity = Geo.renderable(engine, groundMesh, groundMi, priority = 5)
-    /* sombra do carro numa camada própria por cima do chão */
-    private val catcherMesh = Geo.ground(engine, GROUND_Y + .002f, 7f, tangents = true)
-    private var catcherMi = mats.catcher.createInstance().apply { setParameter("strength", .5f) }
-    private val catcherEntity = Geo.renderable(engine, catcherMesh, catcherMi, priority = 6, shadows = true)
     private val screenMesh = Geo.screen(engine)
     private val rainMi = mats.rain.createInstance()
     private val rainEntity = Geo.renderable(engine, screenMesh, rainMi, priority = 7)
     private val sun = em.create()
-    /** textura de ruído pronta (nuvens, rocha, rachaduras, estrelas): gerada uma vez, só lida */
+    /** textura de ruído pronta (nuvens, rocha, rachaduras, estrelas): lida direto do asset noise-512.bin */
     private val noiseTex: Texture = run {
-        val bytes = Scenery.prepareNoise()
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val bytes = Scenery.prepareNoise(ctx)
         val n = Scenery.NOISE
         val levels = (floor(kotlin.math.log2(n.toFloat())) + 1).toInt()
         Texture.Builder().width(n).height(n).levels(levels).sampler(Texture.Sampler.SAMPLER_2D)
@@ -109,6 +113,7 @@ class World private constructor(val ctx: Context) {
                 bytes.rewind()
                 t.setImage(engine, 0, Texture.PixelBufferDescriptor(bytes, Texture.Format.RGBA, Texture.Type.UBYTE))
                 t.generateMipmaps(engine)
+                Diag.mark("Cena: noiseTex (${android.os.SystemClock.elapsedRealtime() - t0} ms)")
             }
     }
     private val noiseSampler = TextureSampler(TextureSampler.MinFilter.LINEAR_MIPMAP_LINEAR, TextureSampler.MagFilter.LINEAR, TextureSampler.WrapMode.REPEAT)
@@ -154,6 +159,11 @@ class World private constructor(val ctx: Context) {
     private val contrast = ArrayList<Swap>()
     private val strips = ArrayList<Swap>()
     private val paintMis = ArrayList<MaterialInstance>()
+    private class PaintSwap(val ri: Int, val prim: Int, val original: MaterialInstance)
+    private val paintSwaps = ArrayList<PaintSwap>()
+    private var ladderAsset: FilamentAsset? = null
+    private var surfAsset: FilamentAsset? = null
+    private var bikeAsset: FilamentAsset? = null
     /** cópias de materiais do carro feitas aqui (liberadas antes dos materiais do carregador) */
     private val ownMis = ArrayList<MaterialInstance>()
     private val plateMis = ArrayList<MaterialInstance>()
@@ -202,15 +212,16 @@ class World private constructor(val ctx: Context) {
         groundMi.setParameter("mirror", 1f)
         groundMi.setParameter("noise", noiseTex, noiseSampler)
         skyMi.setParameter("noise", noiseTex, noiseSampler)
-        Diag.log("Cena: céu, chão e sol ok · ${Diag.mem()}")
+        Diag.mark("Cena: céu, chão e sol ok · ${Diag.mem()}")
         Thread({
             val t0 = android.os.SystemClock.uptimeMillis()
             val d = Scenery.ranges.map { Scenery.build(it, GROUND_Y) }
-            Diag.log("Montanhas geradas em ${android.os.SystemClock.uptimeMillis() - t0} ms")
+            Diag.mark("Montanhas geradas em ${android.os.SystemClock.uptimeMillis() - t0} ms")
             android.os.Handler(android.os.Looper.getMainLooper()).post { if (alive) { mountainData = d; buildMountains() } }
         }, "ex2-montanhas").start()
         compileScenery()
         startLoading()
+        Diag.mark("Cena: World.init total (${android.os.SystemClock.elapsedRealtime() - tWorld0} ms)")
     }
 
     /* ---------------- parâmetros com segurança ---------------- */
@@ -274,25 +285,29 @@ class World private constructor(val ctx: Context) {
 
     /** etapa opcional: se falhar, registra e segue (o carro aparece mesmo assim) */
     private inline fun step(name: String, block: () -> Unit) {
+        val t0 = android.os.SystemClock.uptimeMillis()
         try { block() } catch (t: Throwable) { Diag.log("Cena: etapa '$name' falhou: ${Log.trace(t)}") }
+        val ms = android.os.SystemClock.uptimeMillis() - t0
+        if (ms >= 10) Diag.mark("Cena: etapa '$name' levou $ms ms")
     }
 
     /* ---------------- carregamento ---------------- */
 
-    private fun readAsset(name: String): ByteBuffer {
+    /** mapeia asset sem descompressão (zero-copy mmap), com fallback seguro se estiver comprimido */
+    private fun readAsset(name: String): ByteBuffer = try {
         ctx.assets.openFd(name).use { fd ->
             fd.createInputStream().channel.use { ch ->
-                return ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
+                ch.map(java.nio.channels.FileChannel.MapMode.READ_ONLY, fd.startOffset, fd.length)
             }
         }
+    } catch (_: Throwable) {
+        val bytes = ctx.assets.open(name).use { it.readBytes() }
+        ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes).also { it.flip() }
     }
 
     private fun startLoading() {
-        val buf = try { readAsset("car.glb") } catch (e: Exception) {
-            // asset comprimido (não deveria): lê inteiro
-            val bytes = ctx.assets.open("car.glb").use { it.readBytes() }
-            ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes).also { it.flip() }
-        }
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val buf = readAsset("car.glb")
         readUnlitNames(buf)
         // 2.8.3: uma cópia só do carro. O carro refletido no lago (2ª cópia, desenhada de cabeça para baixo)
         // custava o carro inteiro de novo e dava falhas de desenho na lataria e nos vidros na central;
@@ -302,12 +317,13 @@ class World private constructor(val ctx: Context) {
         asset = a
         instances = inst.filterNotNull()
         resLoader.asyncBeginLoad(a)
-        Diag.log("Modelo: ${a.entities.size} entidades, ${instances.size} instâncias; sol=${lm.hasComponent(sun)}")
+        Diag.mark("Modelo: createInstancedAsset (${android.os.SystemClock.elapsedRealtime() - t0} ms), ${a.entities.size} entidades, ${instances.size} instâncias; sol=${lm.hasComponent(sun)}")
     }
 
     private fun finishLoading() {
         val a = asset ?: return
-        Diag.log("Cena: modelo carregado, montando peças")
+        val tFinish0 = android.os.SystemClock.elapsedRealtime()
+        Diag.mark("Cena: modelo carregado, montando peças")
         a.releaseSourceData()
         val real = instances[0]
         val names = HashMap<Int, String>()
@@ -427,21 +443,33 @@ class World private constructor(val ctx: Context) {
         }
 
         Diag.log("Montagem: contraste ${contrast.size}, frisos ${strips.size}")
+
+        // mapeamento das partes de lataria para plotagens completas 
+        for (k in instances.indices) {
+            for (i in 0 until count) {
+                val e = perInstance[k][i]
+                if (!rm.hasComponent(e)) continue
+                val ri = rm.getInstance(e)
+                for (p in 0 until rm.getPrimitiveCount(ri)) {
+                    val mi = rm.getMaterialInstanceAt(ri, p)
+                    if (mi.name == PAINT || mi in paintMis) {
+                        paintSwaps.add(PaintSwap(ri, p, mi))
+                    }
+                }
+            }
+        }
+
         step("lanternas traseiras sem cromado") { tailLampLook(ents0, perInstance, names) }
         step("placas") { placePlates(ents0, perInstance, names) }
-        step("interior") { loadInterior() }
+        // interior.glb, hubcap.glb, wheels.glb/caliper.glb, ladder.glb, surfboard.glb, bike.glb e feixes
+        // carregam sob demanda (somente se ativos nas Prefs ou quando o usuário abrir porta/ativar acessório)
         step("lanternas") { buildLamps(ents0, perInstance, tagOf) }
-        step("feixes") { buildBeams() }
         step("emblema") { setupBadge(ents0, perInstance, names) }
         // (2.8.0: o volume escuro dentro da carroceria saiu, a pedido do usuário; os vidros escuros e
         //  o forro das portas sempre visível fazem o mesmo papel — ver updateDoorInteriors)
         if (USE_SHADE) step("interior escuro") { buildShade() }
-        step("luz de freio central") { buildBrakeBar(ents0, names) }
         step("tampa do gancho de reboque") { buildTowCap() }
         if (CAR_MIRROR) step("reflexo leve") { loadMirrorLod() }
-        // (2.8.1: a placa escura do "fundo do reflexo" saiu — vista de cima ela aparecia pelo lago como
-        //  uma sombra quadrada embaixo do carro)
-        step("calotas") { loadHubcaps() }
         step("rodas") { setupWheels() }
 
         // animações (mesmos índices nas duas instâncias)
@@ -454,7 +482,7 @@ class World private constructor(val ctx: Context) {
         step("luzes") { applyLights() }
         step("portas") { applyAnimations() }
         step("reflexo") { applyReflection() }
-        Diag.log("Cena: carro pronto · ${Diag.mem()}")
+        Diag.mark("Cena: finishLoading concluído em ${android.os.SystemClock.elapsedRealtime() - tFinish0} ms · ${Diag.mem()}")
         precompileCar()
         tryShowCar()
         touch()
@@ -476,9 +504,13 @@ class World private constructor(val ctx: Context) {
 
     /** sombra sob o carro: 0 até o carro entrar, depois aparece junto com ele (~0,4 s) */
     private var contactK = 0f
+    /** 0 = LED do Tuning apagado, 1 = aceso */
+    private var ledFill = 0f
     private fun applyContact() {
         val day = env?.day ?: 1f
-        groundMi.setParameter("contact", (.85f + .15f * day) * contactK)
+        // LED aceso: a luz dele preenche a sombra de contato dos pneus (senão o LED somado em cima da
+        // sombra virava um filete rosa saturado na base da roda)
+        groundMi.setParameter("contact", (.85f + .15f * day) * contactK * (1f - .7f * ledFill))
         applyRoad()
     }
     private var warmUntil = 0f
@@ -490,24 +522,40 @@ class World private constructor(val ctx: Context) {
      * Prepara (compila) antes os materiais que o carro usa: sem isso a placa de vídeo faz isso ao
      * desenhar pela primeira vez e o carro demora a aparecer. Avisa quando terminar (máx. 10 s).
      */
+    /** entidades do carro/acessórios só entram na cena quando carShown == true (evita peças flutuando antes do carro) */
+    private fun addCarEntity(e: Int) { if (carShown && e != 0) scene.addEntity(e) }
+    private fun addCarEntities(ents: IntArray) { if (carShown && ents.isNotEmpty()) scene.addEntities(ents) }
+
     private var carCompiled = false
     private fun precompileCar() {
-        val list = (probeLit + probeUnlit).distinct()
-        if (list.isEmpty()) { carCompiled = true; return }
+        val lit = probeLit.distinct()
+        val unlit = probeUnlit.distinct().filter { it !in lit }
+        val total = lit.size + unlit.size
+        if (total == 0) { carCompiled = true; return }
         val main = android.os.Handler(android.os.Looper.getMainLooper())
-        var left = list.size
+        var left = total
         val t0 = android.os.SystemClock.uptimeMillis()
         val done = Runnable {
             if (--left == 0 && !carCompiled) {
                 carCompiled = true
-                Diag.log("Materiais do carro prontos em ${android.os.SystemClock.uptimeMillis() - t0} ms")
+                Diag.mark("Materiais do carro prontos em ${android.os.SystemClock.uptimeMillis() - t0} ms")
                 tryShowCar()
             }
         }
-        val variants = com.google.android.filament.Material.UserVariantFilterBit.DIRECTIONAL_LIGHTING or
-            com.google.android.filament.Material.UserVariantFilterBit.DYNAMIC_LIGHTING
-        for (m in list) m.compile(com.google.android.filament.Material.CompilerPriorityQueue.HIGH, variants, main, done)
-        main.postDelayed({ if (!carCompiled) { carCompiled = true; Diag.log("Materiais do carro: tempo esgotado"); tryShowCar() } }, 10_000)
+        // 1º quadro usa luz direcional (faróis spot começam apagados): compila DIRECTIONAL_LIGHTING na fila HIGH
+        // e aquece DYNAMIC_LIGHTING em fila LOW sem bloquear a entrada do carro
+        for (m in lit) m.compile(
+            com.google.android.filament.Material.CompilerPriorityQueue.HIGH,
+            com.google.android.filament.Material.UserVariantFilterBit.DIRECTIONAL_LIGHTING,
+            main, done
+        )
+        for (m in unlit) m.compile(com.google.android.filament.Material.CompilerPriorityQueue.HIGH, 0, main, done)
+        for (m in lit) m.compile(
+            com.google.android.filament.Material.CompilerPriorityQueue.LOW,
+            com.google.android.filament.Material.UserVariantFilterBit.DYNAMIC_LIGHTING,
+            null, null
+        )
+        main.postDelayed({ if (!carCompiled) { carCompiled = true; Diag.mark("Materiais do carro: tempo esgotado (4 s)"); tryShowCar() } }, 4_000)
     }
 
     private fun tryShowCar() {
@@ -520,13 +568,24 @@ class World private constructor(val ctx: Context) {
             scene.addEntities(lod.entities)
         } else for (inst in instances) scene.addEntities(inst.entities)
         hubAsset?.let { scene.addEntities(it.entities) }
+        if (innerDiscs.isNotEmpty()) scene.addEntities(innerDiscs.toIntArray())
+        interiorAsset?.let { scene.addEntities(it.entities) }
+        ladderAsset?.let { scene.addEntities(it.entities); applyLadder() }
+        surfAsset?.let { scene.addEntities(it.entities); applySurf() }
+        bikeAsset?.let { scene.addEntities(it.entities); applyBike() }
+        if (tuneEntities.isNotEmpty()) { scene.addEntities(tuneEntities.toIntArray()); applyTuning() }
         if (shadeEntity != 0) { scene.addEntity(shadeEntity); applyShade() }
+        if (towCap != 0) scene.addEntity(towCap)
+        if (underEntity != 0) scene.addEntity(underEntity)
+        if (lamps.isNotEmpty()) scene.addEntities(IntArray(lamps.size) { lamps[it].glow })
+        if (spots.isNotEmpty()) scene.addEntities(spots.toIntArray())
+        if (beamEnts.isNotEmpty()) scene.addEntities(beamEnts.toIntArray())
         applyBeams()
         applyUnderbody()
         // a placa de vídeo prepara os materiais do carro em segundo plano: alguns quadros seguidos
         // garantem que ele apareça (sem isso só surgia no próximo toque)
         warmUntil = clock + 3f
-        Diag.log("Carro na tela" + if (warmStart) " (abertura rápida)" else "")
+        Diag.mark("Carro na tela" + if (warmStart) " (abertura rápida)" else "")
         if (!warmStart) Prefs.get(ctx).edit().putInt(SHOWN_VERSION, BuildConfig.VERSION_CODE).apply()
         touch()
         android.os.Handler(android.os.Looper.getMainLooper()).post { carListeners.toList().forEach { it() } }
@@ -543,12 +602,23 @@ class World private constructor(val ctx: Context) {
         when (k) {
             "sun" -> lm.setIntensity(li, f)
             "ibl" -> scene.indirectLight?.intensity = f
+            "open" -> v.split(',').forEach { n -> if (n.isNotEmpty()) setOpening(n.removePrefix("-"), !n.startsWith("-")) }
+            // teste: "gpu" (filtro antigo) | "cpu" | "v0".."v3" (orientação do cubo do processador)
+            "iblmode" -> {
+                if (v.startsWith("v")) { IblBake.variant = v.drop(1).toIntOrNull() ?: 0; IblBake.forget(ctx) }
+                gpuIbl = v == "gpu"
+                ibl.remove(FIXED_IBL)?.let { (l, t) -> scene.indirectLight = null; engine.destroyIndirectLight(l); engine.destroyTexture(t) }
+                scene.indirectLight = indirect(FIXED_IBL).also { it.intensity = (env?.iblIntensity ?: 1f) * IBL_SCALE }
+                touch()
+            }
             "ao" -> paintMis.forEach { mi -> try { mi.setParameter("aoStrength", f) } catch (t: Throwable) { Diag.log("ao: $t") } }
             "occl" -> paintMis.forEach { mi -> Diag.log("${mi.name} aoStrength? ${has(mi, "aoStrength")}") }
             "dir" -> v.split(',').mapNotNull { it.toFloatOrNull() }.takeIf { it.size == 3 }?.let { lm.setDirection(li, it[0], it[1], it[2]) }
             "shadow" -> lm.setShadowCaster(li, f > 0)
             "mirror" -> groundMi.setParameter("mirror", f)
             "steer" -> setMotion(0f, f)          // teste: esterça as rodas com o carro parado
+            "spin" -> { spinRad = Math.toRadians(f.toDouble()).toFloat(); motionDirty = true; touch() }   // teste: roda parada num ângulo
+            "drop" -> setDrop(f)                 // teste: rebaixamento 0..1
             // teste: lados desenhados dos vidros (back/front/none)
             "shade" -> { if (shadeEntity != 0) rm.setLayerMask(rm.getInstance(shadeEntity), 0xff, if (f > 0) 1 else 0); touch() }
             "glassrough" -> { for (mi in glassMis) set(mi, "roughnessFactor", f); touch() }
@@ -659,7 +729,8 @@ class World private constructor(val ctx: Context) {
             MaterialInstance.duplicate(src, src.name + if (smoke) "_tailSmoke" else "_tailMatte").also { mi ->
                 ownMis.add(mi)
                 if (smoke) {
-                    set(mi, "metallicFactor", 0f); set(mi, "roughnessFactor", .06f)
+                    // .12 e não .06: polida demais, a borda da capa piscava em pontinhos (serrilhado de reflexo)
+                    set(mi, "metallicFactor", 0f); set(mi, "roughnessFactor", .12f)
                     set(mi, "baseColorFactor", .012f, .010f, .012f, .22f)
                 } else {
                     set(mi, "metallicFactor", 0f); set(mi, "roughnessFactor", .55f)
@@ -737,10 +808,17 @@ class World private constructor(val ctx: Context) {
     /* ---------------- movimento: rodas, esterço e carroceria ---------------- */
 
     /** um nó de roda (pneu, calota ou roda de liga) do carro ou do reflexo, com a pose original */
-    private class WheelNode(val entity: Int, val base: FloatArray, val center: FloatArray, val front: Boolean)
+    private class WheelNode(val entity: Int, val base: FloatArray, val center: FloatArray, val front: Boolean, val spin: Boolean = true,
+                            /** roda do Tuning: gira em torno do PRÓPRIO eixo (+Z do cubo), não do X do carro */
+                            val localSpin: Boolean = false) {
+        val spun = FloatArray(16)
+    }
     private val wheelNodes = ArrayList<WheelNode>()
     private var speedTarget = 0f; private var speedNow = 0f          // m/s (negativo = ré)
     private var steerTarget = 0f; private var steerNow = 0f          // graus, + = esquerda
+    /** câmeras do papel de parede: velocidade atual (m/s, negativa = ré) e esterço (graus, + = esquerda) */
+    val speedMs get() = speedNow
+    val steerDeg get() = steerNow
     private var spinRad = 0f
     private var accelSmooth = 0f
     private var tiltPitch = 0f; private var tiltRoll = 0f
@@ -748,7 +826,11 @@ class World private constructor(val ctx: Context) {
 
     /** velocidade (km/h, negativa = ré) e ângulo das rodas dianteiras (graus, + = esquerda) */
     fun setMotion(kmh: Float, wheelDeg: Float) {
-        speedTarget = kmh / 3.6f; steerTarget = wheelDeg.coerceIn(-35f, 35f)
+        val sp = kmh / 3.6f; val st = wheelDeg.coerceIn(-35f, 35f)
+        // o carro manda o mesmo valor várias vezes por segundo: só acorda as telas quando muda
+        // (com o carro andando a animação já pede quadros sozinha)
+        if (Math.abs(sp - speedTarget) < .01f && Math.abs(st - steerTarget) < .05f) return
+        speedTarget = sp; steerTarget = st
         touch()
     }
 
@@ -807,50 +889,85 @@ class World private constructor(val ctx: Context) {
         val rollT = (steerNow / 35f * min(1f, Math.abs(speedNow) / 12f) * 2.2f).coerceIn(-2.2f, 2.2f)
         tiltPitch += (pitchT - tiltPitch) * min(1f, dt * 4f)
         tiltRoll += (rollT - tiltRoll) * min(1f, dt * 4f)
-        val moving = Math.abs(speedNow) > .02f || Math.abs(steerTarget - steerNow) > .05f ||
+        // suspensão a ar: o volante pede altura (tabela medida no Blender); até ~5° nada muda.
+        // Usa o maior entre o volante pedido e o atual para subir ANTES do pneu encostar.
+        val dropGoal = min(dropTarget, safeDrop(max(Math.abs(steerNow), Math.abs(steerTarget))))
+        val dd = dropGoal - dropNow
+        dropNow += if (dd < 0f) max(dd, -AIR_UP * dt) else min(dd, AIR_DOWN * dt)
+        val moving = Math.abs(dropGoal - dropNow) > .0005f || Math.abs(speedNow) > .02f || Math.abs(steerTarget - steerNow) > .05f ||
             Math.abs(tiltPitch) > .01f || Math.abs(tiltRoll) > .01f || Math.abs(dv) > .01f
         if (!moving && !motionDirty) return false
         motionDirty = moving
         val cs = cos(spinRad); val ss = sin(spinRad)
         val st = Math.toRadians(steerNow.toDouble()).toFloat()
         val cy = cos(st); val sy = sin(st)
-        val out = FloatArray(16)
+        val out = mOut
         // inclinação da carroceria em torno do centro do carro no chão
         val p = Math.toRadians(tiltPitch.toDouble()).toFloat(); val q = Math.toRadians(tiltRoll.toDouble()).toFloat()
         val cp = cos(p); val sp = sin(p); val cq = cos(q); val sq = sin(q)
         // Rx(pitch) · Rz(roll)
-        val t = floatArrayOf(cq, sq * cp, sq * sp, 0f, -sq, cq * cp, cq * sp, 0f, 0f, -sp, cp, 0f, 0f, 0f, 0f, 1f)
-        val pv = floatArrayOf(0f, GROUND_Y, .13f)
-        t[12] = pv[0] - (t[0] * pv[0] + t[4] * pv[1] + t[8] * pv[2])
-        t[13] = pv[1] - (t[1] * pv[0] + t[5] * pv[1] + t[9] * pv[2])
-        t[14] = pv[2] - (t[2] * pv[0] + t[6] * pv[1] + t[10] * pv[2])
+        val t = mTilt
+        t[0] = cq; t[1] = sq * cp; t[2] = sq * sp; t[3] = 0f; t[4] = -sq; t[5] = cq * cp; t[6] = cq * sp; t[7] = 0f
+        t[8] = 0f; t[9] = -sp; t[10] = cp; t[11] = 0f; t[15] = 1f
+        val px = 0f; val py = GROUND_Y; val pz = .13f        // centro do carro no chão
+        t[12] = px - (t[0] * px + t[4] * py + t[8] * pz)
+        t[13] = py - (t[1] * px + t[5] * py + t[9] * pz) - dropNow     // rebaixamento (Tuning)
+        t[14] = pz - (t[2] * px + t[6] * py + t[10] * pz)
         // as rodas NÃO inclinam com a carroceria (afundavam no chão): desfaz a inclinação nelas
-        val tInv = rigidInverse(t)
-        val tmp = FloatArray(16)
+        val tInv = rigidInverse(t, mTiltInv)
+        val tmp = mTmp
+        // carro bem baixo: cambagem negativa e roda um pouco para dentro (senão o pneu sai pela lataria)
+        val sk = ((dropNow - STANCE_FROM) / (MAX_DROP - STANCE_FROM)).coerceIn(0f, 1f).let { it * it * (3 - 2 * it) }
+        val cam = Math.toRadians((STANCE_CAMBER * sk).toDouble()).toFloat()
+        val cc = cos(cam); val sc = sin(cam)
+        val a = m3a; val b = m3b; val m = m3m
         for (w in wheelNodes) {
-            // M = T(c) · Ry(esterço, só dianteiras) · Rx(giro) · T(−c) · pose original
-            val r = FloatArray(16)
+            // M = T(c) · Ry(esterço, só dianteiras) · Rz(cambagem) · Rx(giro) · T(−c) · pose original (+ recuo para dentro)
+            val r = mWheel
             val ycos = if (w.front) cy else 1f; val ysin = if (w.front) sy else 0f
-            // Ry · Rx (coluna principal)
-            r[0] = ycos; r[1] = 0f; r[2] = -ysin; r[3] = 0f
-            r[4] = ysin * ss; r[5] = cs; r[6] = ycos * ss; r[7] = 0f
-            r[8] = ysin * cs; r[9] = -ss; r[10] = ycos * cs; r[11] = 0f
+            val ss = if (w.spin && !w.localSpin) ss else 0f; val cs = if (w.spin && !w.localSpin) cs else 1f      // pinça do Tuning: só vira
+            val side = if (w.center[0] > 0f) 1f else -1f
+            val sz = side * sc                                                   // topo da roda para dentro
+            // Ry · Rz (coluna principal)
+            a[0] = ycos; a[1] = 0f; a[2] = -ysin; a[3] = 0f; a[4] = 1f; a[5] = 0f; a[6] = ysin; a[7] = 0f; a[8] = ycos
+            b[0] = cc; b[1] = sz; b[2] = 0f; b[3] = -sz; b[4] = cc; b[5] = 0f; b[6] = 0f; b[7] = 0f; b[8] = 1f
+            mul3(a, b, m)
+            // · Rx(giro)
+            b[0] = 1f; b[1] = 0f; b[2] = 0f; b[3] = 0f; b[4] = cs; b[5] = ss; b[6] = 0f; b[7] = -ss; b[8] = cs
+            mul3(m, b, a)
+            r[0] = a[0]; r[1] = a[1]; r[2] = a[2]; r[4] = a[3]; r[5] = a[4]; r[6] = a[5]; r[8] = a[6]; r[9] = a[7]; r[10] = a[8]
             val c = w.center
-            r[12] = c[0] - (r[0] * c[0] + r[4] * c[1] + r[8] * c[2])
+            r[12] = c[0] - (r[0] * c[0] + r[4] * c[1] + r[8] * c[2]) - side * STANCE_TUCK * sk
             r[13] = c[1] - (r[1] * c[0] + r[5] * c[1] + r[9] * c[2])
             r[14] = c[2] - (r[2] * c[0] + r[6] * c[1] + r[10] * c[2])
-            r[15] = 1f
-            mul(r, w.base, tmp)
+            r[3] = 0f; r[7] = 0f; r[11] = 0f; r[15] = 1f
+            if (w.localSpin) {
+                // base · Rz(giro): o sentido segue o lado (o +Z do cubo aponta para fora da roda)
+                val g = if (w.base[8] >= 0f) spinRad else -spinRad
+                val gc = cos(g); val gs = sin(g)
+                val bb = w.base; val o = w.spun
+                for (k in 0 until 4) {
+                    val x = bb[k]; val y = bb[4 + k]
+                    o[k] = x * gc + y * gs; o[4 + k] = -x * gs + y * gc
+                    o[8 + k] = bb[8 + k]; o[12 + k] = bb[12 + k]
+                }
+                mul(r, o, tmp)
+            } else mul(r, w.base, tmp)
             mul(tInv, tmp, out)      // (o pai das rodas é o nó da cena, sem transformação própria)
             tm.setTransform(tm.getInstance(w.entity), out)
         }
-        bodyRoots.forEachIndexed { i, ri ->
+        for (i in bodyRoots.indices) {
+            val ri = bodyRoots[i]
             if (i == 0) tm.setTransform(ri, t)
             else { mul(MIRROR_M, t, out); tm.setTransform(ri, out) }     // reflexo: espelho · inclinação
         }
         return true
     }
     private var motionDirty = false
+    /** contas do movimento: reaproveitadas a cada quadro (o Filament copia as matrizes ao receber) */
+    private val mOut = FloatArray(16); private val mTilt = FloatArray(16); private val mTiltInv = FloatArray(16)
+    private val mTmp = FloatArray(16); private val mWheel = FloatArray(16)
+    private val m3a = FloatArray(9); private val m3b = FloatArray(9); private val m3m = FloatArray(9)
 
     /**
      * Freios (disco e pinça): são uma peça só para as 4 rodas e não viram com o volante; com a roda
@@ -859,16 +976,30 @@ class World private constructor(val ctx: Context) {
      */
     private val brakeEnts = ArrayList<Int>()
     private var brakesShown = true
-    private fun applyBrakes() {
-        val show = trim.wheels != "cover15" && Math.abs(steerNow) < 3f
-        if (show == brakesShown) return
+    private fun applyBrakes(force: Boolean = false) {
+        val show = trim.wheels != "cover15" && Math.abs(steerNow) < 3f && !customWheels
+        if (show == brakesShown && !force) return
         brakesShown = show
         for (e in brakeEnts) rm.setLayerMask(rm.getInstance(e), 0xff, if (show) 1 else 0)
     }
 
+    /** 3×3 coluna principal: o = a · b */
+    private fun mul3(a: FloatArray, b: FloatArray, o: FloatArray) {
+        for (col in 0..2) for (row in 0..2) o[col * 3 + row] = a[row] * b[col * 3] + a[3 + row] * b[col * 3 + 1] + a[6 + row] * b[col * 3 + 2]
+    }
+
+    /** quanto dá para rebaixar (m) com a roda virada nesse ângulo sem o pneu sair pela lataria */
+    private fun safeDrop(deg: Float): Float {
+        val i = SAFE_DEG.indexOfFirst { it >= deg }
+        if (i < 0) return SAFE_DROP.last()
+        if (i == 0) return SAFE_DROP[0]
+        val k = (deg - SAFE_DEG[i - 1]) / (SAFE_DEG[i] - SAFE_DEG[i - 1])
+        return SAFE_DROP[i - 1] + (SAFE_DROP[i] - SAFE_DROP[i - 1]) * k
+    }
+
     /** inversa de rotação + translação (sem escala) */
-    private fun rigidInverse(m: FloatArray): FloatArray {
-        val o = FloatArray(16)
+    private fun rigidInverse(m: FloatArray, o: FloatArray = FloatArray(16)): FloatArray {
+        o[3] = 0f; o[7] = 0f; o[11] = 0f
         for (r in 0..2) for (c in 0..2) o[c * 4 + r] = m[r * 4 + c]
         for (r in 0..2) o[12 + r] = -(o[r] * m[12] + o[4 + r] * m[13] + o[8 + r] * m[14])
         o[15] = 1f
@@ -945,19 +1076,28 @@ class World private constructor(val ctx: Context) {
         for ((node, mirror) in targets) {
             val e = Geo.renderable(engine, disc, dmi, priority = 4)
             tm.create(e); tm.setParent(tm.getInstance(e), tm.getInstance(node))
-            scene.addEntity(e)
             hubEntities.add(e); innerDiscs.add(e)
             if (mirror) hubMirror.add(e)
         }
+        addCarEntities(a.entities)
+        if (innerDiscs.isNotEmpty()) addCarEntities(innerDiscs.toIntArray())
         Diag.log("Calota Pro: ${targets.size} rodas, ${hubEntities.size} peças")
     }
 
     private val innerDiscs = ArrayList<Int>()
     private var innerMi: MaterialInstance? = null
 
-    /** calota nova só na versão Pro (e a do reflexo só com reflexo ligado) */
+    /** calota nova só na versão Pro (carregada sob demanda; no reflexo só com reflexo ligado) */
     private fun applyHubcaps() {
-        val pro = trim.wheels == "cover15"
+        val pro = trim.wheels == "cover15" && !customWheels
+        if (pro && hubAsset == null && loaded) {
+            step("calotas (sob demanda)") { loadHubcaps() }
+            if (hubAsset != null) {
+                for (p in parts) if (hubNode.matches(p.tag)) {
+                    for (e in p.renderables) rm.setLayerMask(rm.getInstance(e), 0xff, 0)
+                }
+            }
+        }
         for (e in hubEntities) {
             val on = pro && (e !in hubMirror || reflection)
             rm.setLayerMask(rm.getInstance(e), 0xff, if (on) 1 else 0)
@@ -978,24 +1118,411 @@ class World private constructor(val ctx: Context) {
 
     /** cabine simplificada (bancos, painel, volante, forro, porta-malas): só desenhada com algo aberto */
     private var interiorAsset: FilamentAsset? = null
-    private var interiorShown = true
+    private var interiorShown = false
 
     private fun loadInterior() {
+        if (interiorAsset != null) return
         try {
-            val bytes = ctx.assets.open("interior.glb").use { it.readBytes() }
-            val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder()).put(bytes)
-            buf.flip()
+            val buf = readAsset("interior.glb")
             val a = loader.createAsset(buf) ?: return
             ResourceLoader(engine, true).apply { loadResources(a); destroy() }
             a.releaseSourceData()
             for (e in a.entities) if (rm.hasComponent(e)) {
                 val ri = rm.getInstance(e)
                 rm.setCastShadows(ri, false); rm.setReceiveShadows(ri, false)
+                rm.setLayerMask(ri, 0xff, 0)
             }
-            scene.addEntities(a.entities)
             interiorAsset = a
-            Diag.log("Interior 3D: ${a.renderableEntities.size} peças")
+            interiorShown = false
+            followBody(a)
+            addCarEntities(a.entities)
+            Diag.log("Interior 3D (sob demanda): ${a.renderableEntities.size} peças")
         } catch (t: Throwable) { Diag.log("Interior 3D falhou: $t") }
+    }
+
+    /* ---------------- escada de teto (acessório Oficina) ---------------- */
+
+    private fun loadLadder() {
+        if (ladderAsset != null) return
+        try {
+            val buf = readAsset("ladder.glb")
+            val a = loader.createAsset(buf) ?: return
+            ResourceLoader(engine, true).apply { loadResources(a); destroy() }
+            a.releaseSourceData()
+            for (e in a.entities) if (rm.hasComponent(e)) {
+                val ri = rm.getInstance(e)
+                rm.setCastShadows(ri, true); rm.setReceiveShadows(ri, false)
+            }
+            ladderAsset = a
+            followBody(a)
+            accPrepare(Customize.PREF_LADDER_COLOR, a, setOf("LadderOrange"))
+            applyAccColors()
+            addCarEntities(a.entities)
+            Diag.log("Escada de teto 3D (sob demanda): ${a.entities.size} peças · materiais ${a.instance.materialInstances.map { it.name }.distinct()}")
+        } catch (t: Throwable) { Diag.log("Escada de teto 3D falhou: $t") }
+    }
+
+    fun applyLadder() {
+        val on = Customize.hasLadder(ctx)
+        if (on && ladderAsset == null && loaded) step("escada (sob demanda)") { loadLadder() }
+        val a = ladderAsset ?: return
+        for (e in a.entities) if (rm.hasComponent(e)) {
+            rm.setLayerMask(rm.getInstance(e), 0xff, if (on) 1 else 0)
+        }
+    }
+
+    fun setLadder(on: Boolean) {
+        Customize.setLadder(ctx, on)
+        applyLadder(); applySurf(); applyBike()
+        touch()
+    }
+
+    /* ---------------- prancha de surf (acessório Oficina, mesmo suporte da escada) ---------------- */
+
+    private fun loadSurf() {
+        if (surfAsset != null) return
+        try {
+            val buf = readAsset("surfboard.glb")
+            val a = loader.createAsset(buf) ?: return
+            ResourceLoader(engine, true).apply { loadResources(a); destroy() }
+            a.releaseSourceData()
+            for (e in a.entities) if (rm.hasComponent(e)) {
+                val ri = rm.getInstance(e)
+                rm.setCastShadows(ri, true); rm.setReceiveShadows(ri, false)
+            }
+            surfAsset = a
+            followBody(a)
+            accPrepare(Customize.PREF_SURF_COLOR, a, setOf("SurfDeck", "SurfBottom"))
+            accPrepare(Customize.PREF_SURF_COLOR, a, setOf("LogoGeelyCinza"), surfLogo)
+            applyAccColors()
+            addCarEntities(a.entities)
+            Diag.log("Prancha de surf 3D (sob demanda): ${a.entities.size} peças · materiais ${a.instance.materialInstances.map { it.name }.distinct()}")
+        } catch (t: Throwable) { Diag.log("Prancha de surf 3D falhou: $t") }
+    }
+
+    fun applySurf() {
+        val on = Customize.hasSurf(ctx)
+        if (on && surfAsset == null && loaded) step("prancha (sob demanda)") { loadSurf() }
+        val a = surfAsset ?: return
+        for (e in a.entities) if (rm.hasComponent(e)) {
+            rm.setLayerMask(rm.getInstance(e), 0xff, if (on) 1 else 0)
+        }
+    }
+
+    fun setSurf(on: Boolean) {
+        Customize.setSurf(ctx, on)
+        applySurf(); applyLadder(); applyBike()
+        touch()
+    }
+
+    /* ---------------- bicicleta com rack próprio (acessório Oficina; quadro na cor do carro) ---------------- */
+
+    private fun loadBike() {
+        if (bikeAsset != null) return
+        try {
+            val buf = readAsset("bike.glb")
+            val a = loader.createAsset(buf) ?: return
+            ResourceLoader(engine, true).apply { loadResources(a); destroy() }
+            a.releaseSourceData()
+            for (e in a.entities) if (rm.hasComponent(e)) {
+                val ri = rm.getInstance(e)
+                rm.setCastShadows(ri, true); rm.setReceiveShadows(ri, false)
+            }
+            val tinta = a.instance.materialInstances.filter { it.name == "BikePaint" }
+            if (tinta.isNotEmpty()) {
+                paintMis.addAll(tinta)
+                val r = srgb(paint.hex shr 16 and 255); val g = srgb(paint.hex shr 8 and 255); val b = srgb(paint.hex and 255)
+                for (mi in tinta) paintParams(mi, r, g, b)
+            }
+            bikeAsset = a
+            followBody(a)
+            accPrepare(Customize.PREF_BIKE_COLOR, a, setOf("BikePaint"))
+            applyAccColors()
+            addCarEntities(a.entities)
+            Diag.log("Bicicleta de teto 3D (sob demanda): ${a.entities.size} peças, tinta ${tinta.size} · materiais ${a.instance.materialInstances.map { it.name }.distinct()}")
+        } catch (t: Throwable) { Diag.log("Bicicleta de teto 3D falhou: $t") }
+    }
+
+    fun applyBike() {
+        val on = Customize.hasBike(ctx)
+        if (on && bikeAsset == null && loaded) step("bicicleta (sob demanda)") { loadBike() }
+        val a = bikeAsset ?: return
+        for (e in a.entities) if (rm.hasComponent(e)) {
+            rm.setLayerMask(rm.getInstance(e), 0xff, if (on) 1 else 0)
+        }
+    }
+
+    fun setBike(on: Boolean) {
+        Customize.setBike(ctx, on)
+        applyBike(); applyLadder(); applySurf()
+        touch()
+    }
+
+    /**
+     * Contorno do carro (CarHull) mais os cantos da caixa de cada acessório de teto à mostra: o papel de
+     * parede projeta esses pontos a cada quadro para o carro (com escada, prancha ou bicicleta) caber na faixa livre.
+     */
+    private var hullCache = CarHull.POINTS
+    private var hullKey = ""
+    fun hull(): FloatArray {
+        val shown = ArrayList<FilamentAsset>(3)
+        ladderAsset?.let { if (Customize.hasLadder(ctx)) shown.add(it) }
+        surfAsset?.let { if (Customize.hasSurf(ctx)) shown.add(it) }
+        bikeAsset?.let { if (Customize.hasBike(ctx)) shown.add(it) }
+        val key = shown.joinToString(",") { System.identityHashCode(it).toString() }
+        if (key == hullKey) return hullCache
+        hullKey = key
+        val base = CarHull.POINTS
+        val out = base.copyOf(base.size + shown.size * 24)
+        var o = base.size
+        for (a in shown) {
+            val box = a.boundingBox
+            val c = box.center; val h = box.halfExtent
+            for (sx in -1..1 step 2) for (sy in -1..1 step 2) for (sz in -1..1 step 2) {
+                out[o++] = c[0] + sx * h[0]; out[o++] = c[1] + sy * h[1]; out[o++] = c[2] + sz * h[2]
+            }
+        }
+        hullCache = out
+        return out
+    }
+
+    /** acessório de teto preso à carroceria: inclina e rebaixa junto com ela */
+    private fun followBody(a: FilamentAsset) {
+        if (instances.isEmpty()) return
+        tm.setParent(tm.getInstance(a.root), tm.getInstance(instances[0].root))
+    }
+
+    /* ---------------- Tuning: rodas trocáveis, LED embaixo do carro e rebaixamento ---------------- */
+
+    /**
+     * wheels.glb: pneu e disco comuns + 10 aros (Rim_<id>), no espaço do nó da roda (+Z = para fora,
+     * mesmas medidas do pneu original). Uma cópia presa a cada roda, que gira e vira com ela.
+     * caliper.glb: pinça de freio comum; não gira, só vira com o volante (nó próprio em wheelNodes).
+     */
+    private val tuneEntities = ArrayList<Int>()
+    /** rodas e pinças do Tuning: saem antes dos materiais do carregador (senão a biblioteca aborta ao fechar) */
+    private val tuneAssets = ArrayList<FilamentAsset>()
+    private val rimEnts = HashMap<String, ArrayList<Int>>()
+    private val kitEnts = ArrayList<Int>()
+    private val rimPaintMis = HashSet<MaterialInstance>()
+    private val discMis = HashSet<MaterialInstance>()
+    private var glowEntity = 0
+    private var glowMi: MaterialInstance? = null
+    private var dropNow = 0f
+    private var dropTarget = 0f
+    private var customWheels = false
+    private val tuneHub = Regex("^X_WHEEL\\|alloy16\\|[1357]$")
+
+    private fun loadTuningWheels() {
+        if (tuneAssets.isNotEmpty()) return
+        val car = asset ?: return
+        val hubs = instances[0].entities.filter { car.getName(it)?.let { n -> tuneHub.matches(n) } == true }
+        if (hubs.isEmpty()) return
+        fun load(name: String): Pair<FilamentAsset, Array<FilamentInstance?>>? {
+            val arr = arrayOfNulls<FilamentInstance>(hubs.size)
+            val a = try { loader.createInstancedAsset(readAsset(name), arr) } catch (t: Throwable) { Diag.log("Tuning $name: $t"); null } ?: return null
+            ResourceLoader(engine, true).apply { loadResources(a); destroy() }
+            a.releaseSourceData()
+            tuneAssets.add(a)
+            return a to arr
+        }
+        val wheels = load("wheels.glb")
+        val calipers = load("caliper.glb")
+        val hm = FloatArray(16)
+        fun prep(e: Int) {
+            tuneEntities.add(e)
+            if (!rm.hasComponent(e)) return
+            val ri = rm.getInstance(e)
+            rm.setCastShadows(ri, false); rm.setReceiveShadows(ri, false)
+        }
+        hubs.forEachIndexed { i, hub ->
+            val hti = tm.getInstance(hub)
+            val hubNode = wheelNodes.firstOrNull { it.entity == hub }
+            val hb = hubNode?.base ?: FloatArray(16).also { tm.getTransform(hti, it) }
+            if (hubNode != null) Diag.log("Tuning: roda $i · giro do cubo original fora do eixo %.1f mm".format(
+                1000f * sqrt((hubNode.center[1] - hb[13]) * (hubNode.center[1] - hb[13]) + (hubNode.center[2] - hb[14]) * (hubNode.center[2] - hb[14]))))
+            val hubParent = tm.getParent(hti)
+            wheels?.second?.get(i)?.let { inst ->
+                val ti = tm.getInstance(inst.root)
+                if (hubParent != 0) tm.setParent(ti, tm.getInstance(hubParent))
+                val base = hb.copyOf()
+                tm.setTransform(ti, base)
+                wheelNodes.add(WheelNode(inst.root, base, floatArrayOf(hb[12], hb[13], hb[14]), hb[14] > 0f, localSpin = true))
+                val zl = sqrt(hb[8] * hb[8] + hb[9] * hb[9] + hb[10] * hb[10])
+                Diag.log("Tuning: roda $i · eixo do cubo inclinado %.2f° do eixo do carro".format(Math.toDegrees(Math.acos((Math.abs(hb[8]) / zl).toDouble().coerceIn(-1.0, 1.0)))))
+                for (e in inst.entities) {
+                    prep(e)
+                    if (!rm.hasComponent(e)) continue
+                    val n = wheels.first.getName(e) ?: ""
+                    if (i == 0) Diag.log("Tuning: peça das rodas '$n'")
+                    if (n.startsWith("Kit_Caliper")) { rm.setLayerMask(rm.getInstance(e), 0xff, 0); continue }
+                    if (n.startsWith("Rim_")) rimEnts.getOrPut(n.removePrefix("Rim_")) { ArrayList() }.add(e) else kitEnts.add(e)
+                    val ri = rm.getInstance(e)
+                    for (p in 0 until rm.getPrimitiveCount(ri)) rm.getMaterialInstanceAt(ri, p).let {
+                        if (it.name == "RimPaint") rimPaintMis.add(it) else if (it.name == "KitDisc") discMis.add(it)
+                    }
+                }
+                addCarEntities(inst.entities)
+            }
+            calipers?.second?.get(i)?.let { inst ->
+                System.arraycopy(hb, 0, hm, 0, 16)
+                val s = sqrt(hm[0] * hm[0] + hm[1] * hm[1] + hm[2] * hm[2])
+                val side = if (hm[12] > 0f) 1f else -1f
+                val base = floatArrayOf(0f, 0f, s, 0f, 0f, -side * s, 0f, 0f, side * s, 0f, 0f, 0f, hm[12], hm[13], hm[14], 1f)
+                val ti = tm.getInstance(inst.root)
+                val parent = tm.getParent(hti)
+                if (parent != 0) tm.setParent(ti, tm.getInstance(parent))
+                tm.setTransform(ti, base)
+                for (e in inst.entities) { prep(e); if (rm.hasComponent(e)) kitEnts.add(e) }
+                addCarEntities(inst.entities)
+                wheelNodes.add(WheelNode(inst.root, base, floatArrayOf(hm[12], hm[13], hm[14]), hm[14] > 0f, spin = false))
+            }
+        }
+        Diag.log("Tuning (sob demanda): ${hubs.size} rodas, aros ${rimEnts.keys}, tinta do aro ${rimPaintMis.size}")
+    }
+
+    private fun buildUnderglow() {
+        if (glowEntity != 0) return
+        val y = GROUND_Y + .0005f; val cz = .13f; val hx = 1.9f; val hz = 3.1f
+        val mesh = Geo.panel(engine, arrayOf(floatArrayOf(-hx, y, cz + hz), floatArrayOf(hx, y, cz + hz),
+            floatArrayOf(hx, y, cz - hz), floatArrayOf(-hx, y, cz - hz)))
+        lateMeshes.add(mesh)
+        val gmi = mats.underglow.createInstance().apply { setParameter("shape", hx, hz, .80f, 1.92f) }
+        glowEntity = Geo.renderable(engine, mesh, gmi, priority = 7)
+        glowMi = gmi
+        tuneEntities.add(glowEntity)
+        addCarEntity(glowEntity)
+    }
+
+    /** aplica as escolhas do Tuning (aro, cor do aro, LED, altura); rodas/pinças/LED carregam sob demanda */
+    fun applyTuning() {
+        val tuneOn = Customize.tuneOn(ctx)
+        val rim = if (tuneOn) Customize.rim(ctx) else Customize.RIM_STOCK
+        val wantCustom = rim != Customize.RIM_STOCK
+        if (wantCustom && tuneAssets.isEmpty() && loaded) step("rodas tuning (sob demanda)") { loadTuningWheels() }
+        if (tuneOn && Customize.hasLed(ctx) && glowEntity == 0 && loaded) buildUnderglow()
+        val was = customWheels
+        customWheels = wantCustom && rimEnts.containsKey(rim)
+        for ((k, list) in rimEnts) for (e in list) rm.setLayerMask(rm.getInstance(e), 0xff, if (customWheels && k == rim) 1 else 0)
+        for (e in kitEnts) rm.setLayerMask(rm.getInstance(e), 0xff, if (customWheels) 1 else 0)
+        // cor do aro: (r, g, b lineares, metálico, aspereza). O prata antigo era um espelho (metálico 1, liso)
+        // e refletia o céu cinza: ficava escuro e sujo. Agora é prata pintado, claro e acetinado.
+        val rc = when (Customize.rimColor(ctx)) {
+            "preto" -> floatArrayOf(.018f, .018f, .02f, .35f, .28f)
+            "grafite" -> floatArrayOf(.055f, .060f, .068f, .70f, .34f)
+            "bronze" -> floatArrayOf(.26f, .16f, .06f, .85f, .32f)
+            "branco" -> floatArrayOf(.80f, .80f, .80f, 0f, .36f)
+            else -> floatArrayOf(.74f, .75f, .77f, .55f, .36f)
+        }
+        for (mi in rimPaintMis) { set(mi, "baseColorFactor", rc[0], rc[1], rc[2], 1f); set(mi, "metallicFactor", rc[3]); set(mi, "roughnessFactor", rc[4]) }
+        // disco sempre escuro (ferro fundido): com o aro claro, um disco prata embolava com os raios
+        for (mi in discMis) { set(mi, "baseColorFactor", .035f, .035f, .038f, 1f); set(mi, "metallicFactor", .55f); set(mi, "roughnessFactor", .5f) }
+        glowMi?.let { mi ->
+            val c = Customize.ledColor(ctx)
+            val on = tuneOn && Customize.hasLed(ctx)
+            val power = Customize.ledPower(ctx)
+            val fill = if (on) power else 0f
+            if (fill != ledFill) { ledFill = fill; applyContact() }
+            mi.setParameter("color", srgb(c shr 16 and 255), srgb(c shr 8 and 255), srgb(c and 255), .25f + power * 2.25f)
+            if (glowEntity != 0) rm.setLayerMask(rm.getInstance(glowEntity), 0xff, if (on) 1 else 0)
+        }
+        dropTarget = if (tuneOn) Customize.drop(ctx) * MAX_DROP else 0f
+        motionDirty = true
+        applyAccColors()
+        if (was != customWheels) {
+            // troca entre roda original e Tuning: refaz a visibilidade das rodas originais
+            if (loaded) { for (p in parts) if (p.tag.startsWith("X_WHEEL|")) {
+                val vis = !customWheels && p.tag.split('|')[1] == trim.wheels && !(hubAsset != null && hubNode.matches(p.tag))
+                val mold = if (instances.size > 1) instances[1].entities.toHashSet() else emptySet<Int>()
+                for (e in p.renderables) rm.setLayerMask(rm.getInstance(e), 0xff, if (vis && (e !in mold || (reflection && e !in mirrorHidden))) 1 else 0)
+            }
+            applyBrakes(force = true); applyHubcaps(); syncMirror() }
+        }
+        touch()
+    }
+
+    fun setRim(id: String) { Customize.setRim(ctx, id); applyTuning() }
+    fun setRimBlack(on: Boolean) { Customize.setRimBlack(ctx, on); applyTuning() }
+    fun setRimColor(id: String) { Customize.setRimColor(ctx, id); applyTuning() }
+    fun setTuneOn(on: Boolean) { Customize.setTuneOn(ctx, on); applyTuning() }
+
+    /* ---------------- cor dos acessórios de teto ---------------- */
+
+    /** uma peça colorível: o material original fica guardado; a cor escolhida vai numa cópia */
+    private class AccSlot(val ri: Int, val prim: Int, val orig: MaterialInstance, val copy: MaterialInstance)
+    private val accSlots = HashMap<String, ArrayList<AccSlot>>()
+    private val surfLogo = ArrayList<AccSlot>()
+
+    /** prepara as peças de [names] do acessório [key] para trocar de cor */
+    private fun accPrepare(key: String, a: FilamentAsset, names: Set<String>, into: ArrayList<AccSlot> = accSlots.getOrPut(key) { ArrayList() }) {
+        val copies = HashMap<MaterialInstance, MaterialInstance>()
+        for (e in a.entities) if (rm.hasComponent(e)) {
+            val ri = rm.getInstance(e)
+            for (p in 0 until rm.getPrimitiveCount(ri)) {
+                val mi = rm.getMaterialInstanceAt(ri, p)
+                if (mi.name !in names) continue
+                val c = copies.getOrPut(mi) { MaterialInstance.duplicate(mi, mi.name + "_cor").also { ownMis.add(it) } }
+                into.add(AccSlot(ri, p, mi, c))
+            }
+        }
+    }
+
+    private fun accHex(v: String): Int? = when {
+        v == "car" -> paint.hex
+        v.startsWith("#") -> v.substring(1).toIntOrNull(16)
+        else -> null
+    }
+
+    private fun accPaint(list: List<AccSlot>, hex: Int?, metal: Float = .1f, rough: Float = .4f) {
+        for (s in list) {
+            if (hex == null) { rm.setMaterialInstanceAt(s.ri, s.prim, s.orig); continue }
+            set(s.copy, "baseColorFactor", srgb(hex shr 16 and 255), srgb(hex shr 8 and 255), srgb(hex and 255), 1f)
+            set(s.copy, "metallicFactor", metal); set(s.copy, "roughnessFactor", rough)
+            rm.setMaterialInstanceAt(s.ri, s.prim, s.copy)
+        }
+    }
+
+    /** luminância relativa (WCAG) de uma cor sRGB */
+    private fun lum(hex: Int) = .2126f * srgb(hex shr 16 and 255) + .7152f * srgb(hex shr 8 and 255) + .0722f * srgb(hex and 255)
+    private fun contrast(a: Int, b: Int): Float { val x = lum(a); val y = lum(b); return (max(x, y) + .05f) / (min(x, y) + .05f) }
+
+    fun applyAccColors() {
+        accSlots[Customize.PREF_LADDER_COLOR]?.let { accPaint(it, accHex(Customize.accColor(ctx, Customize.PREF_LADDER_COLOR)), .05f, .45f) }
+        accSlots[Customize.PREF_BIKE_COLOR]?.let { accPaint(it, accHex(Customize.accColor(ctx, Customize.PREF_BIKE_COLOR)).takeIf { Customize.accColor(ctx, Customize.PREF_BIKE_COLOR) != "car" }, paint.metal, paint.rough) }
+        accSlots[Customize.PREF_SURF_COLOR]?.let { list ->
+            val hex = accHex(Customize.accColor(ctx, Customize.PREF_SURF_COLOR))
+            accPaint(list, hex, .05f, .35f)
+            // logo Geely sempre legível: entre o cinza original, grafite escuro e branco, a que mais contrasta com a prancha
+            if (hex == null) accPaint(surfLogo, null)
+            else {
+                val logo = listOf(0x5A666E, 0x1C2024, 0xF4F5F7).maxByOrNull { contrast(it, hex) } ?: 0x1C2024
+                accPaint(surfLogo, logo, .1f, .45f)
+            }
+        }
+        touch()
+    }
+
+    fun setAccColor(key: String, v: String) { Customize.setAccColor(ctx, key, v); applyAccColors() }
+    fun setLed(on: Boolean) { Customize.setLed(ctx, on); applyTuning() }
+    fun setLedColor(c: Int) { Customize.setLedColor(ctx, c); applyTuning() }
+    fun setLedPower(f: Float) { Customize.setLedPower(ctx, f); applyTuning() }
+    /** 0 = altura de fábrica … 1 = carro no chão */
+    fun setDrop(f: Float) { Customize.setDrop(ctx, f); applyTuning() }
+
+    /* ---------------- plotagens personalizadas (Oficina) ---------------- */
+
+    fun applyWrap() {
+        for (s in paintSwaps) rm.setMaterialInstanceAt(s.ri, s.prim, s.original)
+        for (s in contrast) {
+            val usePaint = !trim.twoTone && (!s.mirror || paint.bodyMirrors)
+            rm.setMaterialInstanceAt(s.ri, s.prim, if (usePaint) s.paint else s.original)
+        }
+    }
+
+    fun setWrap(wrapId: String) {
+        Customize.setWrap(ctx, wrapId)
+        applyWrap()
+        touch()
     }
 
     private fun setInteriorVisible(show: Boolean) {
@@ -1053,7 +1580,6 @@ class World private constructor(val ctx: Context) {
             val gmi = mats.glow.createInstance()
             val ge = Geo.renderable(engine, glowMesh, gmi, priority = 6)
             rm.setLayerMask(rm.getInstance(ge), 0xff, 0)
-            scene.addEntity(ge)
             lamps.add(Lamp(f[1], f.getOrNull(2)?.toIntOrNull() ?: 1, f.getOrNull(3)?.toIntOrNull() ?: 0, mis, center, size, normal, ge, gmi).also { l ->
                 l.entity = e0; l.center0 = center.copyOf(); l.normal0 = normal.copyOf(); l.w0inv = invert(w)
             })
@@ -1072,7 +1598,6 @@ class World private constructor(val ctx: Context) {
                 .direction(-l.center[0] * .3f, -.08f, 1f)
                 .spotLightCone(.25f, .5f).falloff(24f).castShadows(false)
                 .build(engine, s)
-            scene.addEntity(s)
             spots.add(s)
         }
         Diag.log("Lanternas: ${lamps.size}, faróis ${spots.size}")
@@ -1092,22 +1617,27 @@ class World private constructor(val ctx: Context) {
 
     private fun srgb(c: Int) = ((c / 255f + .055f) / 1.055f).pow(2.4f)
 
+    private fun paintParams(mi: MaterialInstance, r: Float, g: Float, b: Float) {
+        set(mi, "baseColorFactor", r, g, b, 1f)
+        set(mi, "metallicFactor", paint.metal)
+        set(mi, "roughnessFactor", paint.rough)
+        set(mi, "clearCoatFactor", 1f)
+        set(mi, "clearCoatRoughnessFactor", paint.coatRough)
+        // a oclusão pré-desenhada da pintura não casa com as portas (manchas escuras)
+        set(mi, "aoStrength", 0f)
+    }
+
     private fun applyConfig(plateChanged: Boolean = true) {
         val r = srgb(paint.hex shr 16 and 255); val g = srgb(paint.hex shr 8 and 255); val b = srgb(paint.hex and 255)
-        for (mi in paintMis) {
-            set(mi, "baseColorFactor", r, g, b, 1f)
-            set(mi, "metallicFactor", paint.metal)
-            set(mi, "roughnessFactor", paint.rough)
-            set(mi, "clearCoatFactor", 1f)
-            set(mi, "clearCoatRoughnessFactor", paint.coatRough)
-            // a oclusão pré-desenhada da pintura não casa com as portas (manchas escuras)
-            set(mi, "aoStrength", 0f)
-        }
+        for (mi in paintMis) paintParams(mi, r, g, b)
         for (s in contrast) {
             val usePaint = !trim.twoTone && (!s.mirror || paint.bodyMirrors)
             rm.setMaterialInstanceAt(s.ri, s.prim, if (usePaint) s.paint else s.original)
         }
         for (s in strips) rm.setMaterialInstanceAt(s.ri, s.prim, if (trim.chrome) s.original else s.black!!)
+        // aplica tuning antes para customWheels refletir a escolha (evita carregar hubcap.glb se rodas custom ativas)
+        applyTuning()
+        applyHubcaps()
         // peças do molde do reflexo só aparecem com reflexo ligado (no cenário Estrada não há reflexo:
         // antes "Editar carro" ligava as rodas do molde e apareciam pneus refletidos no asfalto)
         val mold = if (instances.size > 1) instances[1].entities.toHashSet() else emptySet<Int>()
@@ -1115,7 +1645,7 @@ class World private constructor(val ctx: Context) {
             val t = p.tag
             val visible = when {
                 hubAsset != null && hubNode.matches(t) -> false      // calota 3D antiga: trocada pela foto
-                t.startsWith("X_WHEEL|") -> t.split('|')[1] == trim.wheels
+                t.startsWith("X_WHEEL|") -> !customWheels && t.split('|')[1] == trim.wheels
                 t.startsWith("X_CAMLENS") -> trim.cameras
                 t.startsWith("X_CAMBLANK") -> !trim.cameras
                 else -> true
@@ -1128,7 +1658,10 @@ class World private constructor(val ctx: Context) {
         if (plateChanged) applyPlate()
         applyBrakes()
         syncMirror()
-        applyHubcaps()
+        applyWrap()
+        applyLadder()
+        applySurf()
+        applyBike()
     }
 
     private fun applyPlate() {
@@ -1146,6 +1679,7 @@ class World private constructor(val ctx: Context) {
 
     /** fundo liso, asfalto com faixas que correm com a velocidade (sem montanhas e lago) */
     private var roadMode = false            // destino
+    val isRoadMode: Boolean get() = roadMode
     private var roadMix = 0f                // 0 = paisagem … 1 = estrada (anima na transição)
     private var roadEntity = 0
     private var roadMi: MaterialInstance? = null
@@ -1303,6 +1837,28 @@ class World private constructor(val ctx: Context) {
         updateDoorInteriors()
     }
 
+    /** esconde céu, chão, estrada, montanhas e reflexos para capturar só o carro com fundo transparente */
+    fun setCarOnly(on: Boolean) {
+        if (on) {
+            rm.setLayerMask(rm.getInstance(skyEntity), 0xff, 0)
+            rm.setLayerMask(rm.getInstance(groundEntity), 0xff, 0)
+            if (roadEntity != 0) rm.setLayerMask(rm.getInstance(roadEntity), 0xff, 0)
+            rm.setLayerMask(rm.getInstance(rainEntity), 0xff, 0)
+            for (p in mountainParts) rm.setLayerMask(rm.getInstance(p.entity), 0xff, 0)
+            lodAsset?.entities?.forEach { if (rm.hasComponent(it)) rm.setLayerMask(rm.getInstance(it), 0xff, 0) }
+            if (instances.size > 1) {
+                for (e in instances[1].entities) if (rm.hasComponent(e)) rm.setLayerMask(rm.getInstance(e), 0xff, 0)
+            }
+            for (e in hubMirror) if (rm.hasComponent(e)) rm.setLayerMask(rm.getInstance(e), 0xff, 0)
+            if (underEntity != 0) rm.setLayerMask(rm.getInstance(underEntity), 0xff, 0)
+            for (e in beamEnts) if (rm.hasComponent(e)) rm.setLayerMask(rm.getInstance(e), 0xff, 0)
+        } else {
+            rm.setLayerMask(rm.getInstance(skyEntity), 0xff, 1)
+            applyMix()
+            applyReflection()
+        }
+    }
+
     /** nós da porta no modelo (as animações têm o nome do lado real; o modelo veio trocado na frente) */
     private val doorNodeOf = mapOf(Openings.FL to "FR", Openings.FR to "FL", Openings.RL to "RL", Openings.RR to "RR")
     private val doorInterior = HashMap<String, MutableList<Int>>()
@@ -1316,6 +1872,7 @@ class World private constructor(val ctx: Context) {
      */
     private fun updateDoorInteriors() {
         val cabinOpen = CABIN_OPENINGS.any { anims[it]?.let { a -> a.target > 0f || a.p > 0f } == true }
+        if (cabinOpen && interiorAsset == null && loaded) step("interior (sob demanda)") { loadInterior() }
         setInteriorVisible(cabinOpen)
         // sem o volume escuro, o forro das portas fica sempre: ele fecha as frestas (senão o céu
         // aparecia por elas como linhas claras)
@@ -1419,7 +1976,6 @@ class World private constructor(val ctx: Context) {
         ownMis.add(mi)
         val e = Geo.renderable(engine, mesh, mi, priority = 4)
         tm.create(e); tm.setParent(tm.getInstance(e), tm.getInstance(root))
-        scene.addEntity(e)
         towCap = e
     }
     private var towCap = 0
@@ -1438,50 +1994,10 @@ class World private constructor(val ctx: Context) {
         val parent = lodAsset?.root ?: instances[1].root
         tm.setParent(tm.getInstance(underEntity), tm.getInstance(parent))
         rm.setLayerMask(rm.getInstance(underEntity), 0xff, 0)
-        scene.addEntity(underEntity)
     }
 
     private fun applyUnderbody() {
         if (underEntity != 0) rm.setLayerMask(rm.getInstance(underEntity), 0xff, if (carShown && reflection) 1 else 0)
-    }
-
-    /* ---------------- luz de freio central ---------------- */
-
-    private var brakeBar = 0
-    private var brakeMi: MaterialInstance? = null
-
-    /**
-     * Barra vermelha fina no pé do vidro traseiro, centralizada, logo acima das letras GEELY (como na
-     * foto do EX2). Presa ao vidro da tampa: acompanha quando o porta-malas abre. Medidas do modelo:
-     * borda de baixo do vidro em y 1,07 / z −1,752; o vidro sobe em direção a y 1,40 / z −1,363.
-     */
-    private fun buildBrakeBar(ents0: IntArray, names: Map<Int, String>) {
-        val glass = ents0.firstOrNull { names[it] == "E22H_Trunk_parts_2" } ?: return
-        val up = floatArrayOf(0f, .647f, .763f)            // ao longo do vidro, para cima
-        val inward = floatArrayOf(0f, -.763f, .647f)       // para dentro do carro
-        // (o vidro do app é quase opaco: a barra fica rente à face externa para não sumir atrás dele)
-        // 1 cm à frente do vidro (rente a ele a barra "picotava" e aparecia só em dois pedaços)
-        val c = floatArrayOf(0f, 1.07f + up[1] * .03f - inward[1] * .010f, -1.752f + up[2] * .03f - inward[2] * .010f)
-        val hw = .19f; val hh = .010f
-        val world = ArrayList<FloatArray>()
-        for ((sx, sy) in listOf(-1f to -1f, 1f to -1f, 1f to 1f, -1f to 1f))
-            world.add(floatArrayOf(c[0] + sx * hw, c[1] + sy * hh * up[1], c[2] + sy * hh * up[2]))
-        // para o espaço do vidro (assim a barra se move junto com a tampa)
-        val w = FloatArray(16); tm.getWorldTransform(tm.getInstance(glass), w)
-        val inv = invert(w) ?: return
-        val pos = FloatArray(12)
-        world.forEachIndexed { i, p ->
-            for (k in 0..2) pos[i * 3 + k] = inv[k] * p[0] + inv[4 + k] * p[1] + inv[8 + k] * p[2] + inv[12 + k]
-        }
-        val mesh = Geo.mesh(engine, pos, shortArrayOf(0, 1, 2, 0, 2, 3))
-        lateMeshes.add(mesh)
-        val mi = mats.shade.createInstance().apply { setParameter("color", 1.05f, .012f, .01f) }   // LED vermelho (forte demais o filtro da tela deixava laranja)
-        brakeMi = mi
-        brakeBar = Geo.renderable(engine, mesh, mi, priority = 6)
-        tm.create(brakeBar)
-        tm.setParent(tm.getInstance(brakeBar), tm.getInstance(glass))
-        rm.setLayerMask(rm.getInstance(brakeBar), 0xff, 0)
-        scene.addEntity(brakeBar)
     }
 
     /** inversa geral 4×4 (coluna principal); null se não inversível */
@@ -1606,16 +2122,18 @@ class World private constructor(val ctx: Context) {
                     }
                     if (high) beamHigh.add(e)
                     rm.setLayerMask(rm.getInstance(e), 0xff, 0)
-                    scene.addEntity(e)
+                    addCarEntity(e)
                     beamEnts.add(e); beamMis.add(mi)
                 }
             }
         }
-        Diag.log("Feixes dos faróis: ${beamEnts.size / 4} faróis × baixo/alto")
+        Diag.log("Feixes dos faróis (sob demanda): ${beamEnts.size / 4} faróis × baixo/alto")
     }
 
     /** baixo aceso com o farol (e junto com o alto); alto só com o alto. Mais visíveis à noite. */
     private fun applyBeams() {
+        if (carShown && (lights.farol || lights.alta) && beamEnts.isEmpty() && loaded) buildBeams()
+        if (beamEnts.isEmpty()) return
         val day = env?.day ?: 1f
         val k = .24f * (1f - .6f * day)
         for ((i, e) in beamEnts.withIndex()) {
@@ -1690,14 +2208,21 @@ class World private constructor(val ctx: Context) {
             // DRL como na foto do carro: linha de LED branca, fina e nítida (forte no próprio LED e
             // halo bem leve); antes: azulada, fraca e com um "borrão" grande em volta
             "drlBar" -> paintLamp(l, if (s.drl) (if (s.farol) 6f else 9f) else 0f, DRL, if (s.drl) .14f else 0f)
-            "drlAccent" -> paintLamp(l, if (s.drl) (if (s.farol) 5f else 8f) else 0f, DRL, if (s.drl) .12f else 0f)
+            // accent apagado: a peça do accent vem em 2 pedaços soltos com falha no meio e desencostada
+            // do gancho — acesa lia como barra de LED "picotada"/defeituosa. O drlBar (gancho) sozinho já
+            // é a assinatura de LED limpa e contínua do EX2; o accent fica como peça apagada dentro da ótica.
+            "drlAccent" -> paintLamp(l, 0f, DRL, 0f)
             // (2.9.0) halo bem mais fraco: o de antes passava da borda da lanterna e "vazava" vermelho na lataria
-            "tail" -> paintLamp(l, if (s.brake) 3.4f else if (s.farol) 1.4f else 0f, TAIL, if (s.brake) .22f else if (s.farol) .08f else 0f)
+            // (2.9.6) sem halo: a peça acesa tem forma de "C" e o centro dela cai no vão do meio da
+            // lanterna, que ficava com uma mancha vermelha que não existe no carro; a barra de LED basta
+            "tail" -> paintLamp(l, if (s.brake) 3.4f else if (s.farol) 1.4f else 0f, TAIL, 0f)
+            // 3ª luz de freio (a barra vermelha do EX2 do site da Geely, no pé do vidro traseiro; ver
+            // tools/fix_tailgate.py): apagada é a peça vermelha do site, acende só com o freio
+            // (vermelho mais puro e mais fraco que a lanterna: com a força dela a barra estourava em laranja-claro)
+            "brake" -> paintLamp(l, if (s.brake) 2.2f else 0f, BRAKE, 0f)
             else -> paintLamp(l, 0f, AMBER, 0f)
         }
         for (sp in spots) lm.setIntensity(lm.getInstance(sp), if (s.farol || s.alta) 2600f else 0f)
-        // luz de freio central (barra no pé do vidro traseiro): só com o freio
-        if (brakeBar != 0) rm.setLayerMask(rm.getInstance(brakeBar), 0xff, if (s.brake && carShown) 1 else 0)
         // (a antiga "poça" de luz pintada no chão saiu: o feixe agora é só o cone)
         groundMi.setParameter("pool", 1f, .86f, .66f, 0f)
         applyBeams()
@@ -1788,6 +2313,7 @@ class World private constructor(val ctx: Context) {
         }
         mountainsReady = true
         applyMountainVisibility()
+        if (roadMix > 0f) applyMix()
         env?.let { applyScenery(it) }
         Diag.log("Montanhas na cena · ${Diag.mem()}")
         touch()
@@ -1821,31 +2347,20 @@ class World private constructor(val ctx: Context) {
      */
     private fun refreshGround() {
         val st = env ?: return
-        run {
-            newGroundInstance()
-            val oldC = catcherMi
-            catcherMi = mats.catcher.createInstance().apply { setParameter("strength", .5f) }
-            rm.setMaterialInstanceAt(rm.getInstance(catcherEntity), 0, catcherMi)
-            engine.destroyMaterialInstance(oldC)
-        }
+        newGroundInstance()
         applyScenery(st)
         applyContact()
-        // malhas também recriadas agora: as criadas na abertura saíam deformadas no emulador
+        // malha também recriada agora: a criada na abertura saía deformada no emulador
         val g = Geo.panel(engine, arrayOf(floatArrayOf(-40f, GROUND_Y, 40f), floatArrayOf(40f, GROUND_Y, 40f),
             floatArrayOf(40f, GROUND_Y, -40f), floatArrayOf(-40f, GROUND_Y, -40f)))
         val gri = rm.getInstance(groundEntity)
         rm.setGeometryAt(gri, 0, com.google.android.filament.RenderableManager.PrimitiveType.TRIANGLES, g.vb, g.ib, 0, g.count)
         rm.setAxisAlignedBoundingBox(gri, g.box)
         lateMeshes.add(g)
-        val c = Geo.ground(engine, GROUND_Y + .002f, 7f, tangents = true)
-        val cri = rm.getInstance(catcherEntity)
-        rm.setGeometryAt(cri, 0, com.google.android.filament.RenderableManager.PrimitiveType.TRIANGLES, c.vb, c.ib, 0, c.count)
-        rm.setAxisAlignedBoundingBox(cri, c.box)
-        lateMeshes.add(c)
-        Diag.log("Lago recriado · ${Diag.mem()}")
+        Diag.mark("Lago recriado · ${Diag.mem()}")
         touch()
         lakeReady = true
-        if (roadMode) applySceneMode()      // pedido antes do chão existir: cria a estrada agora
+        if (roadMode || roadMix > 0f) applySceneMode()      // pedido antes do chão existir: cria a estrada agora
         buildMountains()
         maybeSceneryReady()
     }
@@ -1855,21 +2370,20 @@ class World private constructor(val ctx: Context) {
     private var ownCompiled = false
 
     private fun compileScenery() {
-        val list = listOf(mats.sky, mats.ground, mats.catcher, mats.glow, mats.rain, mats.mountain, mats.spot, mats.badge, mats.beam, mats.road)
+        // só os 4 materiais visíveis do cenário; todos são Shading.UNLIT → variante base (0)
+        val list = listOf(mats.sky, mats.ground, mats.road, mats.mountain)
         val main = android.os.Handler(android.os.Looper.getMainLooper())
         var left = list.size
         val t0 = android.os.SystemClock.uptimeMillis()
         val done = Runnable {
             if (--left == 0 && !ownCompiled) {
                 ownCompiled = true
-                Diag.log("Materiais do cenário prontos em ${android.os.SystemClock.uptimeMillis() - t0} ms")
+                Diag.mark("Materiais do cenário prontos em ${android.os.SystemClock.uptimeMillis() - t0} ms")
                 maybeSceneryReady()
             }
         }
-        val variants = com.google.android.filament.Material.UserVariantFilterBit.DIRECTIONAL_LIGHTING or
-            com.google.android.filament.Material.UserVariantFilterBit.DYNAMIC_LIGHTING
-        for (m in list) m.compile(com.google.android.filament.Material.CompilerPriorityQueue.CRITICAL, variants, main, done)
-        main.postDelayed({ if (!ownCompiled) { ownCompiled = true; maybeSceneryReady() } }, 8_000)
+        for (m in list) m.compile(com.google.android.filament.Material.CompilerPriorityQueue.CRITICAL, 0, main, done)
+        main.postDelayed({ if (!ownCompiled) { ownCompiled = true; Diag.mark("Materiais do cenário: tempo esgotado"); maybeSceneryReady() } }, 5_000)
     }
 
     private fun maybeSceneryReady() {
@@ -1879,7 +2393,7 @@ class World private constructor(val ctx: Context) {
         touch()
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             sceneryReady = true
-            Diag.log("Cenário na tela")
+            Diag.mark("Cenário na tela")
             sceneryListeners.toList().forEach { it() }
         }, 250)
     }
@@ -1932,94 +2446,67 @@ class World private constructor(val ctx: Context) {
         if (!lm.hasComponent(sun)) { Diag.log("Sol tinha sumido: recriado"); buildSun(); env?.let { envKey = "" } }
     }
 
-    /**
-     * Ambiente HDR para os reflexos: a foto do céu (devolvida à intensidade "real") escurecida,
-     * mais três painéis de luz — um grande em cima e dois laterais nas direções das luzes de
-     * preenchimento do site (5, 3.5, 6) e (-6, 2.5, -3). É isso que dá o brilho de verniz.
-     */
-    private fun studioEnvironment(sky: Bitmap): Texture {
+    /** teste (emulador): filtro antigo, na placa de vídeo — só para comparar com o calculado no processador */
+    private fun gpuReflections(key: String): Texture {
+        val bmp = skyBitmap(key, 4)
+        val (px, _) = IblBake.studio(bmp)
+        bmp.recycle()
         val w = 512; val h = 256
-        val src = Bitmap.createScaledBitmap(sky, w, h, true)
-        val px = IntArray(w * h); src.getPixels(px, 0, w, 0, 0, w, h)
-        if (src !== sky) src.recycle()
-        fun lin(c: Int) = ((c / 255f + .055f) / 1.055f).pow(2.4f)
-        fun inv(y0: Float): Float { val y = min(y0, .97f); val A = 2.43f * y - 2.51f; val B = .59f * y - .03f; val C = .14f * y
-            return (-B - sqrt(max(B * B - 4 * A * C, 0f))) / (2 * A) }
-        fun norm(x: Float, y: Float, z: Float): FloatArray { val l = sqrt(x * x + y * y + z * z); return floatArrayOf(x / l, y / l, z / l) }
-        val fill1 = norm(5f, 3.5f, 6f); val fill2 = norm(-6f, 2.5f, -3f)
-        // painel: brilho dentro de um "retângulo" angular em volta da direção (largo na horizontal)
-        fun panel(d: FloatArray, c: FloatArray, wide: Float, tall: Float): Float {
-            val horiz = sqrt(d[0] * d[0] + d[2] * d[2]).coerceAtLeast(1e-4f)
-            val ch = sqrt(c[0] * c[0] + c[2] * c[2])
-            val dot = ((d[0] * c[0] + d[2] * c[2]) / (horiz * ch)).coerceIn(-1f, 1f)
-            val dAz = kotlin.math.acos(dot)
-            val dEl = abs(kotlin.math.asin(d[1].coerceIn(-1f, 1f)) - kotlin.math.asin(c[1]))
-            val ea = 1f - ((dAz / wide - .8f) / .2f).coerceIn(0f, 1f)
-            val ee = 1f - ((dEl / tall - .8f) / .2f).coerceIn(0f, 1f)
-            return ea * ee
-        }
         val half = java.nio.ByteBuffer.allocateDirect(w * h * 4 * 2).order(ByteOrder.nativeOrder())
         val sb = half.asShortBuffer()
-        for (j in 0 until h) {
-            val th = Math.PI * (j + .5) / h
-            for (i in 0 until w) {
-                val ph = ((i + .5) / w - .5) * 2 * Math.PI
-                val d = floatArrayOf((Math.sin(ph) * Math.sin(th)).toFloat(), Math.cos(th).toFloat(), (-Math.cos(ph) * Math.sin(th)).toFloat())
-                val p = px[j * w + i]
-                var r = inv(lin(p shr 16 and 255)) * .45f
-                var g = inv(lin(p shr 8 and 255)) * .45f
-                var b = inv(lin(p and 255)) * .45f
-                val top = ((d[1] - .80f) / .08f).coerceIn(0f, 1f) * 5f            // softbox em cima
-                val s1 = panel(d, fill1, .55f, .10f) * 6f                             // faixa lateral 1
-                val s2 = panel(d, fill2, .45f, .08f) * 3.5f                           // faixa lateral 2
-                val add = top + s1 + s2
-                r += add; g += add; b += add
-                sb.put(android.util.Half.toHalf(r)); sb.put(android.util.Half.toHalf(g))
-                sb.put(android.util.Half.toHalf(b)); sb.put(android.util.Half.toHalf(1f))
-            }
+        for (i in 0 until w * h) {
+            sb.put(android.util.Half.toHalf(px[i * 3])); sb.put(android.util.Half.toHalf(px[i * 3 + 1]))
+            sb.put(android.util.Half.toHalf(px[i * 3 + 2])); sb.put(android.util.Half.toHalf(1f))
         }
         half.rewind()
-        val levels = (floor(kotlin.math.log2(w.toFloat())) + 1).toInt()
-        val t = Texture.Builder().width(w).height(h).levels(levels)
+        val eq = Texture.Builder().width(w).height(h).levels((floor(kotlin.math.log2(w.toFloat())) + 1).toInt())
             .sampler(Texture.Sampler.SAMPLER_2D).format(Texture.InternalFormat.RGBA16F)
             .usage(Texture.Usage.DEFAULT or Texture.Usage.GEN_MIPMAPPABLE).build(engine)
-        keepAlive.add(half)   // a cópia para a placa de vídeo acontece depois
-        t.setImage(engine, 0, Texture.PixelBufferDescriptor(half, Texture.Format.RGBA, Texture.Type.HALF))
-        t.generateMipmaps(engine)
-        return t
-    }
-
-    /** luz ambiente (reflexos na pintura) gerada da própria foto do céu */
-    private fun indirect(key: String): IndirectLight {
-        ibl[key]?.let { return it.first }
-        // reflexos de estúdio (como o site): céu escurecido + painéis de luz fortes
-        val bmp = skyBitmap(key, 4)
-        val eq = studioEnvironment(bmp)
-        bmp.recycle()
-        Diag.log("Cena: gerando luz ambiente de $key")
-        // ferramenta criada uma vez só: liberar e recriar apagava a luz do sol (defeito da biblioteca)
+        keepAlive.add(half)
+        eq.setImage(engine, 0, Texture.PixelBufferDescriptor(half, Texture.Format.RGBA, Texture.Type.HALF))
+        eq.generateMipmaps(engine)
         val tools = iblTools ?: IBLPrefilterContext(engine).let { c ->
             Triple(c, IBLPrefilterContext.EquirectangularToCubemap(c), IBLPrefilterContext.SpecularFilter(c))
         }.also { iblTools = it }
         val cube = tools.second.run(eq)
         val refl = tools.third.run(cube)
         engine.destroyTexture(eq); engine.destroyTexture(cube)
-        ensureSun()
-        val light = IndirectLight.Builder().reflections(refl).intensity(IBL_SCALE).build(engine)
-        // memória: guarda no máximo 2 ambientes (o atual e o anterior)
-        for (k in ibl.keys.toList()) {
-            if (ibl.size < 2) break
-            val (l, t) = ibl[k] ?: continue
-            if (l === scene.indirectLight) continue
-            ibl.remove(k)
-            // libera só depois: a placa de vídeo ainda pode estar usando (trocas rápidas corrompiam a pintura)
-            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                if (alive && l !== scene.indirectLight) { engine.destroyIndirectLight(l); engine.destroyTexture(t) }
-            }, 2000)
+        return refl
+    }
+
+    /** cubo dos reflexos já filtrado no processador (IblBake): só envia para a placa de vídeo */
+    private fun cpuReflections(b: IblBake.Baked): Texture {
+        val t = Texture.Builder().width(IblBake.FACE).height(IblBake.FACE).levels(IblBake.LEVELS)
+            .sampler(Texture.Sampler.SAMPLER_CUBEMAP).format(Texture.InternalFormat.RGBA16F).build(engine)
+        for (l in 0 until IblBake.LEVELS) {
+            val size = IblBake.FACE shr l
+            val data = b.levels[l]
+            val buf = ByteBuffer.allocateDirect(data.size * 2).order(ByteOrder.nativeOrder())
+            buf.asShortBuffer().put(data); buf.rewind()
+            t.setImage(engine, l, 0, 0, 0, size, size, 6, Texture.PixelBufferDescriptor(buf, Texture.Format.RGBA, Texture.Type.HALF))
         }
+        return t
+    }
+
+    /**
+     * Luz ambiente (reflexos na pintura): ambiente de estúdio calculado no processador, uma vez só
+     * (IblBake). NADA de filtro na placa de vídeo: refazê-lo a cada montagem da cena deixava, na Mali
+     * da central, o carro branco com quadrados coloridos até fechar o app (2.9.1/2.9.2).
+     */
+    private fun indirect(key: String): IndirectLight {
+        ibl[key]?.let { return it.first }
+        val t0 = android.os.SystemClock.uptimeMillis()
+        val b = IblBake.get(ctx)
+        val refl = if (gpuIbl) gpuReflections(key) else cpuReflections(b)
+        ensureSun()
+        val light = IndirectLight.Builder().reflections(refl).irradiance(3, b.sh).intensity(IBL_SCALE).build(engine)
+        Diag.log("Cena: luz ambiente pronta em ${android.os.SystemClock.uptimeMillis() - t0} ms (${if (gpuIbl) "placa de vídeo" else "processador"})")
+        ibl[key]?.let { (l, t) -> engine.destroyIndirectLight(l); engine.destroyTexture(t) }
         ibl[key] = light to refl
         return light
     }
+    /** teste: true = filtro antigo na placa de vídeo */
+    private var gpuIbl = false
 
     /* ---------------- quadro a quadro ---------------- */
 
@@ -2089,6 +2576,9 @@ class World private constructor(val ctx: Context) {
 
     /** antes de desenhar uma câmera: céu centrado nela, halos virados para ela */
     private val lateMeshes = ArrayList<Mesh>()
+    /** matrizes do prepare(): reaproveitadas (roda a cada quadro, por câmera) */
+    private val pSky = floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f)
+    private val pLw = FloatArray(16); private val pDlt = FloatArray(16); private val pGlow = FloatArray(16)
 
     fun prepare(camModel: FloatArray, aspect: Float) {
         if (!groundFresh && env != null) {
@@ -2096,9 +2586,10 @@ class World private constructor(val ctx: Context) {
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ refreshGround() }, 300)
         }
         val cx = camModel[12]; val cy = camModel[13]; val cz = camModel[14]
-        tm.setTransform(tm.getInstance(skyEntity), floatArrayOf(1f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 0f, 1f, 0f, cx, cy, cz, 1f))
+        val sk = pSky; sk[12] = cx; sk[13] = cy; sk[14] = cz
+        tm.setTransform(tm.getInstance(skyEntity), sk)
         skyMi.setParameter("misc", clock, if (clouds) 1f else 0f, 0f, 0f)   // nuvens andam com o tempo
-        val lw = FloatArray(16); val dlt = FloatArray(16)
+        val lw = pLw; val dlt = pDlt; val g = pGlow
         for (l in lamps) {
             val ri = rm.getInstance(l.glow)
             if (l.base <= 0f) { rm.setLayerMask(ri, 0xff, 0); continue }
@@ -2125,17 +2616,18 @@ class World private constructor(val ctx: Context) {
             val sy = l.size[1] * (if (signal) 1.8f else if (l.kind == "beam") 1.6f else if (tail) .9f else 1.35f) + (if (tail) 0f else .03f)
             // empurra o halo um pouco para fora da lente, na direção da câmera
             val px = l.center[0] + dx / len * .02f; val py = l.center[1] + dy / len * .02f; val pz = l.center[2] + dz / len * .02f
-            tm.setTransform(tm.getInstance(l.glow), floatArrayOf(
-                camModel[0] * sx, camModel[1] * sx, camModel[2] * sx, 0f,
-                camModel[4] * sy, camModel[5] * sy, camModel[6] * sy, 0f,
-                camModel[8], camModel[9], camModel[10], 0f,
-                px, py, pz, 1f))
+            g[0] = camModel[0] * sx; g[1] = camModel[1] * sx; g[2] = camModel[2] * sx; g[3] = 0f
+            g[4] = camModel[4] * sy; g[5] = camModel[5] * sy; g[6] = camModel[6] * sy; g[7] = 0f
+            g[8] = camModel[8]; g[9] = camModel[9]; g[10] = camModel[10]; g[11] = 0f
+            g[12] = px; g[13] = py; g[14] = pz; g[15] = 1f
+            tm.setTransform(tm.getInstance(l.glow), g)
             l.glowMi.setParameter("color", l.color[0], l.color[1], l.color[2], l.base * k)
         }
     }
 
     fun destroy() {
         alive = false
+        engine.flushAndWait()
         for (m in mountainParts) { scene.remove(m.entity); engine.destroyEntity(m.entity); engine.destroyMaterialInstance(m.mi) }
         mountainParts.clear()
         for (e in beamEnts) { scene.remove(e); engine.destroyEntity(e) }
@@ -2150,15 +2642,20 @@ class World private constructor(val ctx: Context) {
         if (underEntity != 0) { scene.remove(underEntity); engine.destroyEntity(underEntity) }
         underMi?.let { engine.destroyMaterialInstance(it) }
         underEntity = 0; underMi = null
-        if (brakeBar != 0) { scene.remove(brakeBar); engine.destroyEntity(brakeBar) }
         if (towCap != 0) { scene.remove(towCap); engine.destroyEntity(towCap); towCap = 0 }
-        brakeMi?.let { engine.destroyMaterialInstance(it) }
-        brakeBar = 0; brakeMi = null
         // calotas presas às rodas do carro e do reflexo: saem primeiro
         for (e in innerDiscs) { scene.remove(e); engine.destroyEntity(e) }
         innerDiscs.clear(); innerMi?.let { engine.destroyMaterialInstance(it) }; innerMi = null
         hubAsset?.let { scene.removeEntities(it.entities); loader.destroyAsset(it) }
         hubAsset = null
+        // Tuning (rodas, pinças, LED) e acessórios de teto: também são do carregador, saem antes dele
+        for (a in tuneAssets) { scene.removeEntities(a.entities); loader.destroyAsset(a) }
+        tuneAssets.clear(); tuneEntities.clear(); rimEnts.clear(); kitEnts.clear(); rimPaintMis.clear(); discMis.clear()
+        accSlots.clear(); surfLogo.clear()
+        if (glowEntity != 0) { scene.remove(glowEntity); engine.destroyEntity(glowEntity); glowEntity = 0 }
+        glowMi?.let { engine.destroyMaterialInstance(it) }; glowMi = null
+        for (a in listOfNotNull(ladderAsset, surfAsset, bikeAsset)) { scene.removeEntities(a.entities); loader.destroyAsset(a) }
+        ladderAsset = null; surfAsset = null; bikeAsset = null
         // o carro leve usa materiais do molde: sai antes do carro
         lodAsset?.let { scene.removeEntities(it.entities); loader.destroyAsset(it) }
         lodAsset = null
@@ -2177,11 +2674,10 @@ class World private constructor(val ctx: Context) {
         ownMis.forEach { engine.destroyMaterialInstance(it) }
         ownMis.clear()
         resLoader.destroy(); loader.destroy(); provider.destroyMaterials(); provider.destroy()
-        for (l in lamps) { engine.destroyEntity(l.glow); engine.destroyMaterialInstance(l.glowMi) }
-        for (s in spots) engine.destroyEntity(s)
-        for (e in listOf(skyEntity, groundEntity, catcherEntity, rainEntity, sun)) engine.destroyEntity(e)
-        listOf(skyMi, groundMi, catcherMi, rainMi).forEach { engine.destroyMaterialInstance(it) }
-        catcherMesh.destroy(engine)
+        for (l in lamps) { scene.remove(l.glow); engine.destroyEntity(l.glow); engine.destroyMaterialInstance(l.glowMi) }
+        for (s in spots) { scene.remove(s); engine.destroyEntity(s) }
+        for (e in listOf(skyEntity, groundEntity, rainEntity, sun)) engine.destroyEntity(e)
+        listOf(skyMi, groundMi, rainMi).forEach { engine.destroyMaterialInstance(it) }
         lateMeshes.forEach { it.destroy(engine) }
         ibl.values.forEach { (l, t) -> engine.destroyIndirectLight(l); engine.destroyTexture(t) }
         iblTools?.let { (c, a, b) -> b.destroy(); a.destroy(); c.destroy() }
@@ -2201,6 +2697,18 @@ class World private constructor(val ctx: Context) {
         const val FIXED_IBL = "day"
         /** raio do pneu (m) para o giro das rodas */
         const val WHEEL_RADIUS = .33f
+        /** rebaixamento máximo (m): carroceria a ~2,5 cm do chão (mais que isso o pneu traseiro sai pela lataria) */
+        const val MAX_DROP = .18f
+        /** altura segura por ângulo do volante (medido no Blender com o pneu do Tuning; até 5° não precisa subir) */
+        val SAFE_DEG = floatArrayOf(0f, 5f, 8f, 15f, 25f, 30f, 35f)
+        val SAFE_DROP = floatArrayOf(.18f, .18f, .08f, .07f, .07f, .05f, .04f)
+        /** suspensão a ar: velocidade de subida e de descida (m/s) */
+        const val AIR_UP = .30f
+        const val AIR_DOWN = .12f
+        /** cambagem negativa (graus) e recuo da roda para dentro (m) no rebaixamento máximo; começa a partir de 8 cm */
+        const val STANCE_CAMBER = 6f
+        const val STANCE_TUCK = .025f
+        const val STANCE_FROM = .08f
         /** duração da transição paisagem ↔ estrada (s) */
         const val ROAD_TRANSITION_S = 2.8f
         /** giro máximo da roda por quadro (rad): ~1/3 do espaço entre os raios da calota */
@@ -2230,6 +2738,7 @@ class World private constructor(val ctx: Context) {
         private val DRL = floatArrayOf(.93f, .97f, 1f)
         private val BEAM = floatArrayOf(1f, .93f, .80f)
         private val TAIL = floatArrayOf(1f, .1f, .03f)      // LED vermelho-alaranjado, como na foto
+        private val BRAKE = floatArrayOf(1f, .02f, .015f)   // 3ª luz de freio
         private val AMBER = floatArrayOf(1f, .50f, .02f)
 
         private var instance: World? = null
@@ -2238,8 +2747,10 @@ class World private constructor(val ctx: Context) {
 
         fun acquire(ctx: Context): World {
             if (instance == null) {
+                val t0 = android.os.SystemClock.elapsedRealtime()
                 com.google.android.filament.utils.Utils.init()
                 instance = World(ctx.applicationContext)
+                Diag.mark("World.acquire total (${android.os.SystemClock.elapsedRealtime() - t0} ms)")
             }
             refs++
             return instance!!
